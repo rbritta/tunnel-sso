@@ -1,0 +1,9 @@
+node_modules/
+*.log
+*.tgz
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
+# private notes: the deployment this was extracted from, never published
+.local/
