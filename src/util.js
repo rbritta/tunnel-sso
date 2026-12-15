@@ -26,7 +26,7 @@ function safeEqual(a, b) {
 
 /** Writes the whole file or nothing: a temporary file next to it, then a rename. */
 function writeFileAtomic(file, text, mode = 0o600) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
     fs.writeFileSync(tmp, text, { mode });
@@ -35,6 +35,17 @@ function writeFileAtomic(file, text, mode = 0o600) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* the original error matters more */ }
     throw err;
   }
+}
+
+/**
+ * Makes sure a file (a SQLite database, before SQLite opens it) exists with mode 0600, and its folder, when this
+ * creates it, with 0700. SQLite gives its -wal and -shm files the mode of the database. On Windows the modes do
+ * nothing: there the folder's permissions decide.
+ */
+function privateFile(file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.closeSync(fs.openSync(file, 'a', 0o600));
+  try { fs.chmodSync(file, 0o600); } catch { /* not the owner: SQLite will say if it cannot write */ }
 }
 
 /** An error that carries the HTTP status it should become. */
@@ -109,9 +120,11 @@ function closest(word, names) {
   return best !== null && bestDistance <= Math.max(2, Math.floor(String(word).length / 3)) ? best : null;
 }
 
-/** Prints at most one line a minute for each `key`: a failing disk must not flood the log. */
-function rateLimitedLogger(log = (line) => console.error(line)) {
-  const last = new Map();
+/**
+ * Prints at most one line a minute for each `key`: a failing disk must not flood the log. Loggers that pass the same
+ * `last` map share the limit.
+ */
+function rateLimitedLogger(log = (line) => console.error(line), last = new Map()) {
   return (key, line) => {
     const now = Date.now();
     if (now - (last.get(key) || 0) < 60000) return;
@@ -121,6 +134,6 @@ function rateLimitedLogger(log = (line) => console.error(line)) {
 }
 
 module.exports = {
-  newToken, isToken, sha256, challengeOf, safeEqual, writeFileAtomic, httpError, readBody, readJson,
+  newToken, isToken, sha256, challengeOf, safeEqual, writeFileAtomic, privateFile, httpError, readBody, readJson,
   sendJson, sendText, redirect, escapeHtml, closest, rateLimitedLogger,
 };

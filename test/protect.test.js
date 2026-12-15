@@ -22,14 +22,44 @@ function local(port, pathName, { method = 'GET', headers = {}, body } = {}) {
   });
 }
 
-test('public paths and hosts outside onlyHost reach the handler untouched', async () => {
-  const f = await family({ protectOptions: { public: [/^\/manifest\.webmanifest$/], onlyHost: (req) => !String(req.headers.host).startsWith('public.') } });
+const TUNNEL = { 'cf-ray': '8f0000000000-GRU', 'cf-connecting-ip': '203.0.113.7' };
+
+test('public paths reach the handler with no login, and with HSTS', async () => {
+  const f = await family({ protectOptions: { public: [/^\/manifest\.webmanifest$/] } });
   try {
     const b = browser();
     const manifest = await b.request(`${f.origin('recipes')}/manifest.webmanifest`);
     assert.equal(manifest.status, 200);
-    assert.equal(JSON.parse(manifest.text).account, null, 'no account, no login');
+    assert.deepEqual(JSON.parse(manifest.text).account, { user: null }, 'no account, no login');
+    assert.equal(manifest.headers.get('strict-transport-security'), 'max-age=31536000');
     assert.equal((await b.request(`${f.origin('recipes')}/`)).status, 303);
+  } finally { await f.stop(); }
+});
+
+test('a host outside onlyHost reaches the handler untouched: no login, no HSTS', async () => {
+  const f = await family({ protectOptions: { onlyHost: (req) => req.headers.host !== 'other.example' } });
+  try {
+    const port = f.appServers.recipes.port;
+    const other = await local(port, '/x', { headers: { ...TUNNEL, host: 'other.example' } });
+    assert.equal(other.status, 200);
+    assert.equal(JSON.parse(other.text).account, null);
+    assert.equal(other.headers['strict-transport-security'], undefined);
+    assert.equal((await local(port, '/x', { headers: TUNNEL })).status, 303, 'its own host still asks for sign-in');
+  } finally { await f.stop(); }
+});
+
+test('a path whose parsed and raw forms could differ gets a 400, public or not', async () => {
+  const f = await family({ protectOptions: { public: [/^\/public\//] } });
+  try {
+    const port = f.appServers.recipes.port;
+    for (const p of ['/public/../admin', '/public/%2e%2e/admin', '/public/.%2E/admin', '/public/x/..', '/public/./x', '//public/x', '/public\\..\\admin', '/public/%5c..%5cadmin', '//[/admin']) {
+      const r = await local(port, p, { headers: TUNNEL });
+      assert.equal(r.status, 400, p);
+      assert.equal(r.text, 'This address is not valid.');
+      assert.equal(r.headers['strict-transport-security'], 'max-age=31536000', `HSTS on ${p}`);
+    }
+    assert.equal((await local(port, '/public/x', { headers: TUNNEL })).status, 200);
+    assert.equal((await local(port, '/public/..x', { headers: TUNNEL })).status, 200, 'dots inside a name are fine');
   } finally { await f.stop(); }
 });
 
@@ -55,7 +85,9 @@ test('a web page on the machine cannot use its door', async () => {
     const port = f.appServers.recipes.port;
     assert.equal((await local(port, '/state.js', { headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-dest': 'script' } })).status, 403);
     assert.equal((await local(port, '/save', { method: 'POST', headers: { origin: 'https://evil.example', 'content-type': 'application/x-www-form-urlencoded' }, body: 'a=1' })).status, 403);
-    assert.equal((await local(port, '/save', { method: 'POST', headers: { origin: 'http://localhost:3100', 'sec-fetch-site': 'same-site' }, body: 'a=1' })).status, 200, 'another app on localhost');
+    assert.equal((await local(port, '/save', { method: 'POST', headers: { origin: 'http://localhost:3100' }, body: 'a=1' })).status, 200, 'a program on the machine that sends an Origin');
+    assert.equal((await local(port, '/state.js', { headers: { 'sec-fetch-site': 'same-site', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'script' } })).status, 403, 'a page on another port of localhost reading a script');
+    assert.equal((await local(port, '/data', { headers: { origin: 'http://localhost:3100', 'sec-fetch-site': 'same-site', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' } })).status, 403, 'or fetching');
     assert.equal((await local(port, '/x', { headers: { host: 'evil.example' } })).status, 303, 'DNS rebinding is not the machine');
   } finally { await f.stop(); }
 });
@@ -128,11 +160,49 @@ test('currentAccount() and detail() inside the handler, the request body events 
   } finally { await f.stop(); }
 });
 
-test('a handler that throws gets a 500 and a log line, and the server goes on', async () => {
-  const f = await family({ handler: (req, res) => { if (req.url === '/boom') throw new Error('boom'); return whoami(req, res); } });
+test('a handler that throws or rejects gets a 500 of its own and a log line, public paths included, and the server goes on', async () => {
+  const handler = (req, res) => {
+    if (req.url.endsWith('/boom')) throw new Error('boom');
+    if (req.url.endsWith('/later')) return Promise.reject(new Error('later'));
+    return whoami(req, res);
+  };
+  const f = await family({ handler, protectOptions: { public: [/^\/public\//] } });
   try {
-    const r = await local(f.appServers.recipes.port, '/boom');
-    assert.equal(r.status, 500);
-    assert.ok(f.logLines.some((l) => /boom/.test(l)));
+    const port = f.appServers.recipes.port;
+    for (const p of ['/boom', '/later', '/public/boom', '/public/later']) {
+      const r = await local(port, p, { headers: p.startsWith('/public') ? TUNNEL : {} });
+      assert.equal(r.status, 500, p);
+      assert.equal(r.text, 'Something went wrong. Try again.', `${p}: not a sign-in error`);
+    }
+    assert.ok(f.logLines.some((l) => /error in the handler: Error: boom/.test(l)));
+    assert.ok(f.logLines.some((l) => /later/.test(l)));
+    assert.equal((await local(port, '/x')).status, 200, 'still serving');
+  } finally { await f.stop(); }
+});
+
+test('an answer to someone signed in is private, no-store, unless the handler says otherwise', async () => {
+  const handler = (req, res) => {
+    if (req.url === '/logo.png') res.setHeader('cache-control', 'public, max-age=60');
+    res.end('x');
+  };
+  const f = await family({ handler, protectOptions: { public: [/^\/manifest/] } });
+  try {
+    const b = browser();
+    await b.signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
+    await b.open(`${f.origin('recipes')}/`);
+    assert.equal((await b.request(`${f.origin('recipes')}/data`, { navigate: false, site: 'same-origin' })).headers.get('cache-control'), 'private, no-store');
+    assert.equal((await b.request(`${f.origin('diet')}/`)).headers.get('cache-control'), 'private, no-store', 'the hub app too');
+    assert.equal((await b.request(`${f.origin('recipes')}/logo.png`, { navigate: false, site: 'same-origin', dest: 'image' })).headers.get('cache-control'), 'public, max-age=60');
+    assert.equal((await b.request(`${f.origin('recipes')}/manifest`)).headers.get('cache-control'), null, 'a public path is the handler\'s business');
+  } finally { await f.stop(); }
+});
+
+test('local: false closes the machine\'s door for that handler', async () => {
+  const f = await family({ protectOptions: { local: false } });
+  try {
+    const port = f.appServers.recipes.port;
+    assert.equal((await local(port, '/state')).status, 303, 'the machine signs in like anyone');
+    assert.equal((await local(port, '/data', { headers: { accept: 'application/json', 'sec-fetch-dest': 'empty' } })).status, 401);
+    assert.throws(() => f.apps.recipes.protect(whoami, { local: 'no' }), /local must be true or false/);
   } finally { await f.stop(); }
 });

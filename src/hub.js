@@ -6,14 +6,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { loadConfig, allowedAt, originsOf } = require('./config');
-const { accountStore, lockStore, verifyPassword, ROOT_LIFETIME } = require('./accounts');
+const crypto = require('node:crypto');
+const { accountStore, lockStore, verifyPassword, prepareDecoy, isOutdated, ROOT_LIFETIME } = require('./accounts');
 const { STRINGS, SECURITY_HEADERS, fill, pageCsp, signinPage, noticePage } = require('./pages');
-const { isLocal, isPage, clientIp, deviceOf, safeNext, readCookie, cookie } = require('./request');
+const { isLocal, isPage, clientIp, addressKey, deviceOf, safeNext, readCookie, cookie } = require('./request');
 const { makeProtect } = require('./guard');
 const { loggerFor } = require('./usage');
-const { isToken, newToken, sha256, challengeOf, safeEqual, readBody, readJson, sendJson, sendText, redirect } = require('./util');
+const { isToken, newToken, sha256, challengeOf, safeEqual, readBody, readJson, sendJson, sendText, redirect, writeFileAtomic, privateFile } = require('./util');
 
 const CODE_LIFETIME = 30000;
+const ROTATE_GRACE = 120000;
 const FORM_LIMIT = 4096;
 const HUB_RESERVED = ['/signin', '/signout'];
 
@@ -25,7 +27,8 @@ CREATE TABLE IF NOT EXISTS code (
   challenge TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS app_session (
-  hash TEXT PRIMARY KEY, root TEXT NOT NULL, user TEXT NOT NULL, app TEXT NOT NULL, expires INTEGER NOT NULL
+  hash TEXT PRIMARY KEY, root TEXT NOT NULL, user TEXT NOT NULL, app TEXT NOT NULL, expires INTEGER NOT NULL,
+  created INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS code_expires ON code (expires);
 CREATE INDEX IF NOT EXISTS app_session_root ON app_session (root);
@@ -34,11 +37,18 @@ CREATE INDEX IF NOT EXISTS app_session_expires ON app_session (expires);
 
 /** Opens `<dir>/hub.db`, the authorization codes and the app sessions. */
 function openHubDb(dir) {
-  fs.mkdirSync(dir, { recursive: true });
-  const db = new DatabaseSync(path.join(dir, 'hub.db'));
+  const file = path.join(dir, 'hub.db');
+  privateFile(file);
+  const db = new DatabaseSync(file);
   db.exec(SCHEMA);
   if (!db.prepare("SELECT value FROM meta WHERE key = 'version'").get()) db.prepare("INSERT INTO meta (key, value) VALUES ('version', '1')").run();
   return db;
+}
+
+/** When the installation first ran with a previous cookie name (ms), kept in `meta` so a restart does not move it. */
+function previousSince(db, name, t) {
+  db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run(`previous since ${name}`, String(t));
+  return Number(db.prepare('SELECT value FROM meta WHERE key = ?').get(`previous since ${name}`).value);
 }
 
 /** The secret an app shows the hub: `<dir>/apps/<id>/secret`. Null when missing or malformed. */
@@ -64,13 +74,18 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
   const say = (line) => log(`tunnel-sso ${config.name}: ${line}`);
   const accounts = accountStore(dir, { allowed: (user) => config.accounts.includes(user), now });
   const locks = lockStore(path.join(dir, 'accounts.locks.json'), { now, log: say });
+  prepareDecoy().catch(() => {}); // so the first unknown user does not pay for making it
+  const deviceCookie = `__Host-${config.name}-device`;
   const appOrigins = Object.values(config.apps).map((a) => a.origin);
   const origins = originsOf(config);
   const usage = config.usage ? loggerFor(config.usage.db, { now, log }) : null;
-  const hubCookie = { name: config.cookies.hub, domain: null, current: true };
-  const candidates = [hubCookie, ...config.cookies.previous.hub];
   let db = null;
   const database = () => db || (db = openHubDb(dir));
+  const hubCookie = { name: config.cookies.hub, domain: null, current: true };
+  /* A previous name reads only sessions created before the hub first ran with it: nothing issues a session under a
+     previous name, so a newer one there was planted (a sibling subdomain can set a cookie for the parent domain). */
+  const candidates = [hubCookie, ...config.cookies.previous.hub.map((c) => ({ ...c, since: previousSince(database(), c.name, now()) }))];
+  const rotated = new Map(); // a previous-name root's hash -> the token that replaced it, for the requests in flight
 
   const page = (res, status, html, headers = {}) => {
     res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', ...SECURITY_HEADERS, 'content-security-policy': pageCsp(appOrigins), ...headers });
@@ -86,16 +101,31 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
     for (const c of candidates) {
       const token = readCookie(req, c.name);
       const session = accounts.rootOf(token);
-      if (session) return { session, token, cookie: c };
+      if (session && (c.current || session.created < c.since)) return { session, token, cookie: c };
     }
     return null;
   }
 
-  /** A root found under a previous name: set the current cookie with the same token, delete the previous one. */
+  /**
+   * A root found under a previous name moves to the current name with a new token (the old one was readable by every
+   * subdomain): the app sessions follow it, and the old token lasts two more minutes for the requests already on
+   * their way, which get the same new token.
+   */
   function upgrade(found) {
     if (!found || found.cookie.current) return [];
-    const left = (found.session.expires - now()) / 1000;
-    return [cookie(config.cookies.hub, found.token, left), cookie(found.cookie.name, '', 0, { domain: found.cookie.domain })];
+    const t = now();
+    for (const [h, r] of rotated) if (r.until <= t) rotated.delete(h);
+    let r = rotated.get(found.session.hash);
+    if (!r) {
+      const { user, device, ip, created, expires } = found.session;
+      const fresh = accounts.openRoot(user, { device, ip, created, expires });
+      database().prepare('UPDATE app_session SET root = ? WHERE root = ?').run(fresh.session.hash, found.session.hash);
+      accounts.endRootAt(found.session.hash, t + ROTATE_GRACE);
+      r = { token: fresh.token, until: t + ROTATE_GRACE };
+      rotated.set(found.session.hash, r);
+    }
+    const left = (found.session.expires - t) / 1000;
+    return [cookie(config.cookies.hub, r.token, left), cookie(found.cookie.name, '', 0, { domain: found.cookie.domain })];
   }
 
   /** Deletes expired codes and sessions, and app sessions whose root is gone. On write paths only. */
@@ -117,6 +147,34 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
   }
 
   const appTitle = (id) => (config.apps[id] && config.apps[id].title) || id;
+
+  // ── the device cookie ──
+
+  /**
+   * After a right password, the browser gets a device cookie: `<user>.<nonce>.<mac>`, signed with `device.key`. It
+   * opens nothing; at the next sign-in of that user from that browser it gives a turn and a counter of its own, so an
+   * attack on the account or a lock on the household's address does not keep the family out.
+   */
+  let deviceSecret = null;
+  function deviceKey() {
+    if (deviceSecret) return deviceSecret;
+    const file = path.join(dir, 'device.key');
+    try { deviceSecret = Buffer.from(fs.readFileSync(file, 'utf8').trim(), 'base64url'); } catch { /* made below */ }
+    if (!deviceSecret || deviceSecret.length < 32) {
+      deviceSecret = crypto.randomBytes(32);
+      writeFileAtomic(file, `${deviceSecret.toString('base64url')}\n`);
+    }
+    return deviceSecret;
+  }
+  const mac = (text) => crypto.createHmac('sha256', deviceKey()).update(`device\0${text}`).digest('base64url');
+  const newDevice = (user) => { const body = `${user}.${newToken().slice(0, 22)}`; return `${body}.${mac(body)}`; };
+  /** The device's nonce when the request carries a valid device cookie for `user`, else null. */
+  function deviceOfUser(req, user) {
+    const value = readCookie(req, deviceCookie);
+    const m = /^([a-z0-9._-]{1,64})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})$/.exec(String(value || ''));
+    if (!m || m[1] !== user || !safeEqual(m[3], mac(`${m[1]}.${m[2]}`))) return null;
+    return m[2];
+  }
 
   // ── the sign-in page ──
 
@@ -146,31 +204,39 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
     const password = String(fields.get('password') || '').slice(0, 256);
     const next = safeNext(fields.get('next'), HUB_RESERVED);
     const ip = clientIp(req) || 'unknown';
-    const until = locks.lockedUntil(ip);
-    if (until) {
-      const minutes = Math.max(1, Math.ceil((until - now()) / 60000));
+    if (!config.accounts.includes(user) && accounts.passwordOf(user)) {
+      say(`${user} has a password but is not in this hub's accounts: if it was just added with "tunnel-sso accounts --add", restart the hub`);
+    }
+    const turn = locks.begin({ ip: addressKey(ip), user, device: deviceOfUser(req, user) });
+    if (turn.locked) {
+      const minutes = Math.max(1, Math.ceil((turn.locked - now()) / 60000));
       return signin(res, 429, { error: fill(strings.locked, { minutes }), user, next }, { 'retry-after': String(minutes * 60) });
     }
+    if (turn.busy) return signin(res, 429, { error: strings.busy, user, next }, { 'retry-after': '3' });
     let right;
+    let stored = null;
     try {
-      const stored = config.accounts.includes(user) ? accounts.passwordOf(user) : null;
-      right = (await verifyPassword(password, stored)) && !!stored;
+      stored = config.accounts.includes(user) ? accounts.passwordOf(user) : null;
+      right = (await verifyPassword(password, stored, { priority: turn.trusted })) && !!stored;
     } catch (err) {
+      turn.release();
       if (err.busy) return signin(res, 503, { error: strings.busy, user, next }, { 'retry-after': '10' });
       throw err;
     }
     const device = deviceOf(h['user-agent']);
     if (!right) {
-      const delay = locks.delay(ip, user);
-      locks.failed(ip, user);
-      if (delay) await wait(delay);
-      say(`wrong password from ${ip} (${device || 'unknown device'})`);
+      const delay = locks.failed(turn);
+      try {
+        if (delay) await wait(delay); // the turn is held through the wait, even if the client hangs up
+      } finally { turn.release(); }
+      say(`wrong password from ${ip} (${device || 'unknown device'})${turn.trusted ? ', a device this user signed in from before' : ''}`);
       return signin(res, 401, { error: strings.wrongPassword, user, next });
     }
-    locks.succeeded(ip, user);
+    locks.succeeded(turn);
+    if (isOutdated(stored)) accounts.rehash(user, password).catch((err) => say(`the password of ${user} was not hashed again: ${err.message}`));
     const { token } = accounts.openRoot(user, { device, ip });
     say(`${user} signed in from ${ip} (${device || 'unknown device'})`);
-    const cookies = [cookie(config.cookies.hub, token, ROOT_LIFETIME / 1000)];
+    const cookies = [cookie(config.cookies.hub, token, ROOT_LIFETIME / 1000), cookie(deviceCookie, newDevice(user), ROOT_LIFETIME / 1000)];
     for (const c of config.cookies.previous.hub) if (readCookie(req, c.name) !== null) cookies.push(cookie(c.name, '', 0, { domain: c.domain }));
     return redirect(res, next, cookies);
   }
@@ -193,8 +259,11 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
     const p = url.searchParams;
     const names = ['client_id', 'redirect_uri', 'code_challenge', 'code_challenge_method', 'state'];
     const appId = p.get('client_id');
-    const app = Object.prototype.hasOwnProperty.call(config.apps, appId) ? config.apps[appId] : null;
-    if (names.some((k) => p.getAll(k).length !== 1) || !app || p.get('redirect_uri') !== `${app.origin}/sso/back`
+    const app = Object.hasOwn(config.apps, appId) ? config.apps[appId] : null;
+    if (p.getAll('client_id').length === 1 && !app) {
+      return sendText(res, 400, `The app "${String(appId).slice(0, 32)}" is not in this hub's configuration: if it was just added, restart the hub.`);
+    }
+    if (names.some((k) => p.getAll(k).length !== 1) || p.get('redirect_uri') !== `${app.origin}/sso/back`
       || p.get('code_challenge_method') !== 'S256' || !isToken(p.get('state')) || !isToken(p.get('code_challenge'))) {
       return sendText(res, 400, 'Invalid authorization request.');
     }
@@ -220,15 +289,16 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
     let body;
     try { body = await readJson(req, 4096); } catch (err) { return sendJson(res, err.status || 400, { error: err.message }); }
     const appId = typeof body.client_id === 'string' ? body.client_id : '';
-    const app = Object.prototype.hasOwnProperty.call(config.apps, appId) ? config.apps[appId] : null;
-    const secret = app ? readSecret(dir, appId) : null;
-    if (!app || !secret || !safeEqual(req.headers.authorization, `Bearer ${secret}`)) return sendJson(res, 403, { error: 'unknown client or wrong secret' });
+    const app = Object.hasOwn(config.apps, appId) ? config.apps[appId] : null;
+    if (!app) return sendJson(res, 403, { error: `app "${appId.slice(0, 32)}" is not in this hub's configuration: if it was just added, restart the hub` });
+    const secret = readSecret(dir, appId);
+    if (!secret || !safeEqual(req.headers.authorization, `Bearer ${secret}`)) return sendJson(res, 403, { error: `wrong secret for app "${appId}": the app and the hub must read the same ${path.join('apps', appId, 'secret')}` });
 
     if (url.pathname === '/sso/session') {
       const s = isToken(body.token) ? database().prepare('SELECT * FROM app_session WHERE hash = ? AND expires > ?').get(sha256(body.token), now()) : null;
       const root = s && s.app === appId ? accounts.rootByHash(s.root) : null;
       const ok = root && root.user === s.user && allowedAt(config, appId, s.user);
-      return sendJson(res, 200, { session: ok ? { user: s.user, expires: s.expires } : null });
+      return sendJson(res, 200, { session: ok ? { user: s.user, expires: s.expires, created: s.created } : null });
     }
     if (url.pathname === '/sso/signout') {
       const s = isToken(body.token) ? database().prepare('SELECT root FROM app_session WHERE hash = ? AND app = ?').get(sha256(body.token), appId) : null;
@@ -253,7 +323,7 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
         return sendJson(res, 400, { error: 'invalid or expired code' });
       }
       const token = newToken();
-      d.prepare('INSERT INTO app_session (hash, root, user, app, expires) VALUES (?, ?, ?, ?, ?)').run(sha256(token), c.root, c.user, appId, root.expires);
+      d.prepare('INSERT INTO app_session (hash, root, user, app, expires, created) VALUES (?, ?, ?, ?, ?, ?)').run(sha256(token), c.root, c.user, appId, root.expires, now());
       d.exec('COMMIT');
       return sendJson(res, 200, { token, expires: root.expires, user: c.user });
     } catch (err) {
@@ -286,15 +356,11 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
   /** Logs a request with an account in the access log, as `protect` does. */
   function track(req, res, user, url = new URL(req.url, 'http://host.invalid')) {
     if (!usage || !user) return;
-    usage.track({ installation: config.name, app: config.hub.id, user, req, res, page: isPage(req), path: url.pathname + url.search });
+    usage.track({ installation: config.name, app: config.hub.id, user, req, res, page: isPage(req), path: url.pathname + (config.usage.query ? url.search : '') });
   }
 
-  const side = {
-    routes, session, track, origins, log: say,
-    allowed: (user) => config.accounts.includes(user),
-    notAllowed: (req, res) => { req.resume(); return sendText(res, 403, 'Not allowed.'); },
-    unavailable: (req, res) => { req.resume(); return sendText(res, 503, strings.unavailable); },
-  };
+  // no `allowed`: a root session of an account not in `accounts` is never found (rootOf)
+  const side = { routes, session, track, origins, strings, log: say };
 
   return {
     config,
@@ -309,8 +375,12 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
       sessions: () => accounts.sessions().map(({ user, device, ip, created, expires }) => ({ user, device, ip, created, expires })),
       revoke: (user) => { const ended = accounts.revoke(user); if (ended.length) endRoots(ended); return ended.length; },
     },
-    close() { if (db) { db.close(); db = null; } },
+    /** Closes the hub's database and its handle on the access log (which writes what it kept in memory). */
+    close() {
+      if (usage) usage.close();
+      if (db) { db.close(); db = null; }
+    },
   };
 }
 
-module.exports = { hub, openHubDb, readSecret, CODE_LIFETIME };
+module.exports = { hub, openHubDb, readSecret, previousSince, CODE_LIFETIME, ROTATE_GRACE };

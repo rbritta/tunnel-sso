@@ -12,19 +12,20 @@ Self-hosting a dozen small apps is easy now: each one is a Node process on the h
 
 - **A login per app** means a password page, a session store and brute-force protection written again in each app, and the family typing a password a dozen times.
 - **A cookie for the whole domain** (`Domain=example.com`) logs you in once, but every subdomain receives it, including the dev server you started last night and the app a friend runs on your tunnel.
-- **An identity provider** (Authelia, Authentik, Keycloak, Cloudflare Access) is built for a reverse proxy and a team: containers, an external identity, an email code, and a login page on another origin. On an iPhone, an app installed on the home screen keeps its own cookies, and a jump to another origin opens a Safari sheet that never comes back to the app.
+- **A forward-auth portal** (Authelia, tinyauth, oauth2-proxy) sits in a reverse proxy, and to sign you in once for every subdomain it keeps its session in a cookie for the parent domain: the same problem, with a login page on its own origin.
+- **An identity provider or a gate** (Pomerium, Cloudflare Access, Authentik, Keycloak) gives each app its own session, but brings a proxy, a container or a vendor account, and its login page is on another origin. On an iPhone, an app installed on the home screen keeps its own cookies, and a jump to another origin opens a Safari sheet that never comes back to the app.
 - **Nobody knows who used what.** Logs say a request arrived; they do not answer "did my partner open the budget app this week?" or "when did I last use the recipes app?".
 
 tunnel-sso is the piece in between: a hub that lives inside one of your apps (the one installed on the phone), its own cookie for every app, and an access log you can ask in plain words.
 
 ## What it does
 
-- **One password, many apps.** The password is typed only at the hub. Every other app gets its own `__Host-` cookie through an authorization code with PKCE: already signed in at the hub, opening another app is two redirects, not a form.
+- **One password, many apps.** The password is typed only at the hub. Every other app gets its own `__Host-` cookie through an authorization code with PKCE: already signed in at the hub, opening another app is a few redirects (four 303s), not a form.
 - **Installations.** One hub with its accounts and its apps is an installation. Two installations on the same machine share nothing: the family's apps with two accounts, the admin tools with one, and a bug in one cannot open the other.
 - **Who opened what.** Every request with an account extends a *visit*: app, account, device, from when to when, and the pages opened. `tunnel-sso usage` answers "the last time each account opened each app" and lists the visits of one account or one app. Writes (anything but GET and HEAD) are audited apart, with the status code and whatever detail the app adds.
-- **The machine itself is let in.** A request born on the host (a bot, a headless browser, a test) that did not come through the tunnel needs no account, and a web page open on the same machine cannot use that door.
-- **Rules for a shared parent domain.** No cookie for the whole domain, no reads by a sibling subdomain (script, fetch, frame), writes only from an app of the same installation, HSTS on every answer through the tunnel.
-- **Brute force costs the attacker, not the family.** Five wrong passwords lock that IP for fifteen minutes, never the account; wrong answers wait longer and longer; the counters survive a restart.
+- **The machine itself is let in.** A request born on the host (a bot, a headless browser, a test) that did not come through the tunnel needs no account, and a web page open on the same machine cannot use that door. An app that needs no such access closes it with `local: false`.
+- **Rules for a shared parent domain.** No cookie for the whole domain, no reads by a sibling subdomain (script, fetch, frame), writes only from an app of the same installation, HSTS on every answer through the tunnel, and `Cache-Control: private, no-store` on every signed-in answer unless the app says otherwise.
+- **Brute force costs the attacker, not the family.** One attempt at a time per address and per name; five wrong passwords lock that address (an IPv6 /64) for fifteen minutes, never the account; wrong answers wait longer and longer. A browser that signed in before keeps a turn of its own, so an attack on the household's address does not lock the family out. The counters survive a restart, and `tunnel-sso unlock` lifts a lock.
 - **Small.** Zero runtime dependencies, CommonJS, Node 22.13+, SQLite through Node's own `node:sqlite`, types included, a CLI that sets up an installation and checks it.
 
 ## Try it
@@ -66,10 +67,10 @@ Without `--walk`, the demo serves the three apps at `http://diet.localhost:4100`
 ## Install
 
 ```sh
-npm install github:rbritta/tunnel-sso
+npm install github:rbritta/tunnel-sso#v0.1.0
 ```
 
-Node 22.13 or newer. Nothing else is installed: the library has no dependencies.
+Node 22.13 or newer. Nothing else is installed: the library has no dependencies. Pin a tag: without one, npm takes whatever the default branch has. The CLI comes with it: run it from the project's folder as `npx tunnel-sso` (npx finds it in `node_modules/.bin`), or as `./node_modules/.bin/tunnel-sso`; outside the project, `npx` would look for the name on the npm registry instead.
 
 ## Set up an installation
 
@@ -88,6 +89,19 @@ npx tunnel-sso app add /srv/tunnel-sso/family budget https://budget.example.com 
 
 `--hub` names the app the hub lives in and its public origin; `--internal` is where the other apps reach it over loopback. `app add` writes the app's secret to `apps/<id>/secret`, mode 0600. The configuration is `tunnel-sso.json` in that folder ([every field](docs/spec.md#1-installation)); a typo in it stops the hub and the apps at start, with the closest valid name, instead of switching a rule off.
 
+What lives in the folder, and who writes it (the hub and the apps run as one user, who owns it):
+
+| File | Written by | Read by |
+| --- | --- | --- |
+| `tunnel-sso.json` | the CLI | the hub and every app, at start |
+| `accounts.json` | the CLI (passwords, revocations) and the hub (sessions) | the hub, whenever it changes |
+| `accounts.locks.json` | the hub, and `tunnel-sso unlock` | the hub |
+| `device.key` | the hub | the hub |
+| `hub.db` | the hub, and `app remove` | the hub |
+| `apps/<id>/secret` | `app add` | the hub and that app |
+| `apps/<id>/client.db` | that app | that app |
+| `usage.db` | every app that logs | `tunnel-sso usage`, `usage.*` in code |
+
 Then the tunnel. `tunnel-sso cloudflared` prints the ingress lines and the DNS commands for your config, and runs nothing:
 
 ```sh
@@ -95,7 +109,7 @@ npx tunnel-sso cloudflared /srv/tunnel-sso/family --tunnel home
 npx tunnel-sso doctor /srv/tunnel-sso/family --cloudflared ~/.cloudflared/config.yml
 ```
 
-`doctor` checks the configuration and the secrets, that the hub answers on loopback, that every app has an ingress pointing at a loopback service, and that no protected port answers on another network interface.
+`doctor` checks the configuration and the secrets, that the hub answers on loopback, that every app has an ingress pointing at a loopback service, that the hub and each app, asked the way the tunnel asks, send a stranger to sign in (an app that forgot `protect` fails here), and that no protected port answers on another network interface.
 
 ## Protect an app
 
@@ -122,7 +136,18 @@ function handler(req, res) {
 }
 ```
 
-`protect` answers the login routes (`/signin`, `/signout`, and `/sso/...` for the exchange), checks the session and the rules below, sets `req.account` and calls the handler. A page asked for while signed out goes to the hub and comes back to the same path; a call that is not a page gets `401 { "signin": true }`, so a front end can reload. A sign-out button is a form that posts to `/signout`, in any app; it signs that device out of every app of the installation.
+An Express app is a handler too, so the whole app goes behind the login the same way:
+
+```js
+const express = require('express');
+const web = express();
+// ... routes, which read req.account
+http.createServer(app.protect(web)).listen(3101, '127.0.0.1');
+```
+
+`protect` answers the login routes (`/signin`, `/signout`, and `/sso/...` for the exchange), checks the session and the rules below, sets `req.account` and calls the handler. A page asked for while signed out goes to the hub and comes back to the same path; a call that is not a page gets `401 { "signin": true }`, so a front end can reload. A sign-out button is a form that posts to `/signout`, in any app; it signs that device out of every app of the installation. An error the handler throws, or a promise it rejects, becomes a 500 and a log line, never a crash.
+
+The options of `protect`: `public`, paths served with no login (`req.account` is `{ user: null }` there); `onlyHost`, for a process that also serves hosts outside the installation, which pass through untouched; `local: false`, to close the machine's door for that handler. WebSocket upgrades do not go through a request handler, so `protect` does not cover them: check `app.session(req)` and the `Origin` in the `upgrade` handler.
 
 Deep in the code, `sso.currentAccount()` says who the request in progress belongs to, and `sso.detail({ record: 42, action: 'delete' })` adds fields to the access log's row of the write in progress. Both work across `await` and in `req.on('data')`.
 
@@ -141,12 +166,12 @@ const hub = sso.hub({
 Every app of every installation can write to one access log, `usage.db` (by default in the installation's folder; point several installations at one file with `"usage": { "db": "..." }`).
 
 ```sh
-npx tunnel-sso usage --dir /srv/tunnel-sso/family                   # the last visit of each account to each app
-npx tunnel-sso usage --dir /srv/tunnel-sso/family --user ana --days 7  # ana's visits, each with its first pages
-npx tunnel-sso usage --dir /srv/tunnel-sso/family --app budget --writes  # what was written in budget, and by whom
+npx tunnel-sso usage /srv/tunnel-sso/family                     # the last visit of each account to each app
+npx tunnel-sso usage /srv/tunnel-sso/family --user ana --days 7    # ana's visits, each with its first pages
+npx tunnel-sso usage /srv/tunnel-sso/family --app budget --writes  # what was written in budget, and by whom
 ```
 
-A visit is one app, one account and one device, from the first request to the last, closed after 30 minutes of silence. A tab that polls for changes keeps its visit open while it is on screen, which is what "was looking at it" means. The same numbers are in code:
+A visit is one app, one account and one device, from the first request to the last, closed after 30 minutes of silence. A tab that polls for changes keeps its visit open while it is on screen, which is what "was looking at it" means. Pages are logged by path; what follows `?` is logged only with `"usage": { "query": true }`, since a query string can carry a search or a token. The same numbers are in code:
 
 ```js
 const { usage } = require('tunnel-sso');
@@ -166,8 +191,11 @@ for (const v of usage.visits({ db: '/srv/tunnel-sso/family/usage.db', user: 'ana
 | A write whose `Origin` is not an app of the same installation, or marked `cross-site` | 403 |
 | A form on another app of the same installation posting here | allowed |
 | Born on the machine: no tunnel headers, a loopback `Host` and a loopback socket | in, as `{ user: null, local: true }` |
-| On the machine, but a browser page from elsewhere (`Sec-Fetch-Site: cross-site`, a foreign `Origin`) | 403 |
-| Five wrong passwords from one IP in 15 minutes | that IP waits 15 minutes; the account is never locked |
+| On the machine, but a browser page from elsewhere (`Sec-Fetch-Site: cross-site`, a foreign `Origin`), or a read from another origin (a page on another port of `localhost`) | 403 |
+| A path with `..` or `.` segments (written or encoded), a backslash, or starting with `//` | 400, public paths included |
+| Signed in, through the tunnel | the answer carries `Cache-Control: private, no-store` unless the app set its own |
+| Two sign-in attempts at once from one address, or for one name | the second gets 429, try again in a moment |
+| Five wrong passwords from one address in 15 minutes | that address (an IPv6 /64) waits 15 minutes; the account is never locked, and a browser that signed in before still gets in |
 
 Every cookie is `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`, one per app; the server keeps only a hash of each token. The reasons for each rule are in [DESIGN.md](DESIGN.md), and the exact behavior in the [specification](docs/spec.md).
 
@@ -175,41 +203,46 @@ Every cookie is `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`, one per app; th
 
 | Export | What it is |
 | --- | --- |
-| `hub({ dir, config?, strings?, colors?, log? })` | The hub, in the app it lives in: `protect(handler, { public?, onlyHost? })`, and for servers that cannot be wrapped `routes(req, res)`, `session(req)`, `track(req, res, user)`; `accounts.users()`, `accounts.sessions()`, `accounts.revoke(user?)`, `accounts.setPassword(user, password)`; `close()`. |
-| `app({ dir, id, config?, strings?, colors?, log? })` | Any other app: `protect`, `routes`, `session`, `track`, `cookieName`, `close()`. |
+| `hub({ dir, config?, strings?, colors?, log?, insecureOrigins? })` | The hub, in the app it lives in: `protect(handler, { public?, onlyHost?, local? })`, and for servers that cannot be wrapped `routes(req, res)`, `session(req)`, `track(req, res, user)`; `accounts.users()`, `accounts.sessions()`, `accounts.revoke(user?)`, `accounts.setPassword(user, password)`; `close()`. |
+| `app({ dir, id, config?, strings?, colors?, log?, insecureOrigins? })` | Any other app: `protect`, `routes`, `session`, `track`, `cookieName`, `close()`. |
 | `currentAccount()` | The account of the request in progress, or null. |
 | `detail(fields)` | Adds fields to the write row of the request in progress. |
 | `isLocal(req)`, `isPage(req)` | The tests `protect` uses: born on this machine; a page a person navigates to. |
 | `usage.last({ db })`, `usage.visits({ db, user?, app?, days? })`, `usage.writes({ db, user?, app?, days? })` | Reading the access log. |
 | `ConfigError` | What a bad `tunnel-sso.json` throws (`code: 'TUNNEL_SSO_CONFIG'`). |
 
-`config` overrides fields of the file, merged one level deep: tests use it for ephemeral ports. The types are in [`index.d.ts`](index.d.ts).
+`config` overrides fields of the file, laid over it field by field: tests use it for ephemeral ports. `insecureOrigins: true` accepts `http://` origins on loopback and `*.localhost` names, for a demo or a test. `close()` writes what the access log kept in memory and lets the files go. The types are in [`index.d.ts`](index.d.ts).
 
 ## CLI
 
 ```
-tunnel-sso init <dir> --name <name> --hub <id>=<origin> --internal <url> [--title <text>]
-tunnel-sso app add <dir> <id> <origin> [--accounts a,b] [--title <text>]
+tunnel-sso init <dir> --name <name> --hub <id>=<origin> --internal <url> [--title <text>] [--insecure]
+tunnel-sso app add <dir> <id> <origin> [--accounts a,b] [--title <text>] [--insecure]
 tunnel-sso app remove <dir> <id>
 tunnel-sso password <dir> <user>          the password comes from stdin (asked twice on a terminal)
 tunnel-sso accounts <dir> [--add <user>] [--remove <user>]
 tunnel-sso sessions <dir>
 tunnel-sso revoke <dir> [<user>]
-tunnel-sso usage (--dir <dir> | --db <file>) [--user <u>] [--app <id>] [--days 30] [--writes] [--json]
+tunnel-sso unlock <dir> [<ip>]            lifts the lock of an address (or all) after too many wrong passwords
+tunnel-sso usage [<dir> | --db <file>] [--user <u>] [--app <id>] [--days 30] [--writes] [--json]
 tunnel-sso cloudflared <dir> [--tunnel <name>]
-tunnel-sso doctor <dir> [--cloudflared <config.yml>]
+tunnel-sso doctor <dir> [--cloudflared <config.yml>] [--insecure]
 ```
 
-`password`, `revoke` and `accounts --remove` take effect at once: the hub reads `accounts.json` again whenever it changes, and the apps learn at their next check, within a minute. `accounts --add`, `app add` and `app remove` change `tunnel-sso.json`, which is read at start: restart the hub and the apps. Exit codes: 0 ok, 1 a check failed or a command was refused, 2 a usage error (with the closest valid option).
+`password`, `revoke`, `accounts --remove` and `unlock` take effect at once: the hub reads `accounts.json` and the lock file again whenever they change, and the apps learn at their next check, within a minute. `accounts --add`, `app add` and `app remove` change `tunnel-sso.json`, which is read at start: restart the hub and the apps (the hub's log says so when it meets an account or an app it does not know yet). Exit codes: 0 ok, 1 a check failed or a command was refused, 2 a usage error (with the closest valid option).
 
 ## Limits
 
 - **One machine.** Sessions, codes and the access log are SQLite files next to the accounts. Several processes on the same host are fine; several hosts are not.
+- **`node:sqlite` is still experimental in Node**: some versions print a warning about it, and its API may change between Node releases.
+- **Phones.** Install the hub's app on the home screen, not the others: an installed web app keeps its own cookies, and a jump to the hub opens a sheet that does not come back. The other apps work best in the browser, where the jump returns.
 - **Node apps.** Protection wraps a `node:http` request handler. Apps in other languages wait for the proxy mode on the [roadmap](TODO.md).
 - **Passwords only.** No second factor and no passkeys yet; both are on the roadmap.
 - **Accounts by command line.** No admin page and no self-service reset: the owner of the machine sets the passwords.
 - **Not an identity provider for other software.** The hub speaks to the apps of its installation over loopback, not OpenID Connect to the world.
 - **Trust in the edge.** The client IP and the "came through the tunnel" signal are headers the Cloudflare edge sets. Behind another proxy, the local test needs that proxy to add `X-Forwarded-For`.
+- **The machine's door.** Any request the machine makes is the machine: an app that fetches URLs a visitor gives it (a link preview, an image proxy) must refuse loopback targets, or the other apps close the door with `local: false`. [DESIGN.md](DESIGN.md) has the details.
+- **WebSocket upgrades** are not covered by `protect`; a server that accepts them checks the session itself.
 
 ## Develop
 

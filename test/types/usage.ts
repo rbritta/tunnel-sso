@@ -3,15 +3,24 @@
 import * as http from 'node:http';
 import * as sso from '../../index';
 import { usage, ConfigError } from '../../index';
-import type { Account, App, AppSession, Hub, HubSession, LastVisit, Visit, Write } from '../../index';
+import type { Account, App, AppSession, Hub, HubSession, LastVisit, ProtectedRequest, Visit, Write } from '../../index';
 
 declare const console: { log(...args: unknown[]): void };
 
 // README: protect an app
-function handler(req: http.IncomingMessage, res: http.ServerResponse): void {
+function handler(req: ProtectedRequest, res: http.ServerResponse): void {
   // req.account: { user: 'ana' }, or { user: null, local: true } for the machine itself
-  const account: Account | undefined = req.account;
-  res.end(`hello ${(account && account.user) || 'machine'}`);
+  const account: Account = req.account;
+  res.end(`hello ${account.user || 'machine'}`);
+}
+
+// README: the handler is any (req, res) function, as in the README
+const inline = (hub: Hub) => hub.protect((req, res) => { res.end(req.account.user ?? 'nobody'); }, { local: false });
+
+// README: Express (any app callable as (req, res))
+declare const expressApp: (req: http.IncomingMessage, res: http.ServerResponse) => void;
+function express(app: App): void {
+  http.createServer(app.protect(expressApp)).listen(3102, '127.0.0.1');
 }
 
 function hubApp(): Hub {
@@ -72,10 +81,12 @@ async function admin(hub: Hub): Promise<void> {
   console.log(hub.accounts.users(), hub.accounts.sessions().map((s) => s.expires), ended);
   try {
     sso.app({ dir: '/srv/tunnel-sso/family', id: 'recipes', config: { apps: { recipes: { origin: 'https://r.example.com' } } }, insecureOrigins: false });
+    sso.hub({ dir: '/srv/tunnel-sso/family', config: { hub: { origin: 'https://hub.example.com' }, usage: { query: true } } });
+    sso.hub({ dir: '/srv/tunnel-sso/family', config: { cookies: { previous: { hub: [{ name: '__Host-old' }, { name: '__Secure-old', domain: 'example.com' }] } } } });
   } catch (err) {
     if (err instanceof ConfigError) console.log(err.code === 'TUNNEL_SSO_CONFIG', err.message);
   }
   hub.close();
 }
 
-export { hubApp, otherApp, localized, deep, report, byHand, admin };
+export { hubApp, otherApp, inline, express, localized, deep, report, byHand, admin };

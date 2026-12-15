@@ -30,11 +30,11 @@ async function family({ name = 'family', apps = { recipes: {}, budget: { account
   for (const user of accounts) if (PASSWORDS[user]) await store.setPassword(user, PASSWORDS[user]);
   const quiet = [];
   const log = (line) => quiet.push(line);
-  const hub = sso.hub({ dir, log, ...options });
+  const hub = sso.hub({ dir, log, insecureOrigins: true, ...options });
   hubServer.set(hub.protect(handler, protectOptions));
   const appObjects = {};
   for (const id of Object.keys(apps)) {
-    appObjects[id] = sso.app({ dir, id, log, sleep: async () => {}, ...options });
+    appObjects[id] = sso.app({ dir, id, log, insecureOrigins: true, sleep: async () => {}, ...options });
     appServers[id].set(appObjects[id].protect(handler, protectOptions));
   }
   return {

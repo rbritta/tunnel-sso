@@ -9,10 +9,18 @@ const os = require('node:os');
 const path = require('node:path');
 const { newToken } = require('../src/util');
 
-process.env.NODE_ENV = 'test';
+const made = [];
+process.once('exit', () => {
+  for (const dir of made) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* a file still open (Windows): the system's cleanup takes it */ }
+  }
+});
 
+/** A temporary directory, deleted when the test file's process ends. */
 function tempDir(prefix = 'tunnel-sso-') {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  made.push(dir);
+  return dir;
 }
 
 /** A server on an ephemeral loopback port whose handler is set later (the config needs the port first). */

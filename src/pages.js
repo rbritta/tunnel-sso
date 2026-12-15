@@ -20,7 +20,9 @@ const STRINGS = {
   unavailable: 'The sign-in service did not answer. Try again in a moment.',
   unavailableTitle: 'Sign-in unavailable',
   tryAgain: 'Try again',
-  signedOut: 'Signed out.',
+  signinFailed: 'The sign-in failed. Try again.',
+  failed: 'Something went wrong. Try again.',
+  badPath: 'This address is not valid.',
 };
 
 const COLORS = {

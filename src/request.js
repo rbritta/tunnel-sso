@@ -2,7 +2,9 @@
 // What a request says about itself: whether the machine sent it, who sent it from where, whether it is a page,
 // and the browser's word on where it came from. Section 2 of docs/spec.md.
 
-const LOOPBACK_NAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+/** The names of the machine itself, as they appear in a URL's host. */
+const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '[::1]'];
+const LOOPBACK_NAMES = new Set(LOOPBACK_HOSTS);
 const LOOPBACK_SOCKETS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const TUNNEL_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'x-forwarded-proto'];
 
@@ -34,6 +36,39 @@ function isLocalFromElsewhere(req) {
 /** The client's address: what the Cloudflare edge reports, else the socket's. */
 const clientIp = (req) => String((req.headers && req.headers['cf-connecting-ip'])
   || (req.socket && req.socket.remoteAddress) || '').slice(0, 64) || null;
+
+/**
+ * The key the brute-force counters use for an address: an IPv4 address as it is, an IPv6 address as its /64 (one
+ * home or one server gets a whole /64, so each of its addresses is the same attacker), anything else as it came.
+ */
+function addressKey(ip) {
+  const s = String(ip ?? '').trim().toLowerCase();
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (mapped) return mapped[1];
+  if (!s.includes(':') || !/^[0-9a-f:.]+$/.test(s)) return s;
+  const halves = s.split('::');
+  if (halves.length > 2) return s;
+  const part = (x) => (x ? x.split(':') : []);
+  const head = part(halves[0]);
+  const tail = halves.length === 2 ? part(halves[1]) : [];
+  if (tail.length && tail[tail.length - 1].includes('.')) tail.splice(-1, 1, '0', '0'); // an embedded IPv4 is past the /64
+  const groups = halves.length === 2 ? [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), ...tail] : head;
+  if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return s;
+  return `${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':')}::/64`;
+}
+
+/**
+ * A request target `protect` can judge: a path that starts with one slash and has no backslash and no `.` or `..`
+ * segment, written or percent-encoded. The decision is made on the parsed URL, the handler routes on the raw one,
+ * and these are the only ways the two can name different paths.
+ */
+function isCleanTarget(target) {
+  const s = String(target ?? '');
+  const end = s.search(/[?#]/);
+  const p = end === -1 ? s : s.slice(0, end);
+  if (!p.startsWith('/') || p.startsWith('//') || /\\|%5c/i.test(p)) return false;
+  return !p.split('/').some((segment) => /^(?:\.|%2e){1,2}$/i.test(segment));
+}
 
 /** A short name for the device, from the user agent. */
 function deviceOf(userAgent) {
@@ -88,12 +123,13 @@ function isWriteAllowed(req, origins) {
 }
 
 /**
- * A path on this host to return to after signing in: `/x?y`, never `//other`, `/\other` or a scheme, at most 512
- * characters. `reserved` lists path prefixes that are never a destination (the sign-in routes themselves).
+ * A path on this host to return to after signing in: `/x?y`, never `//other`, `/\other` or a scheme, printable
+ * ASCII only (a `Location` header takes nothing else; a browser sends other characters percent-encoded), at most
+ * 512 characters. `reserved` lists path prefixes that are never a destination (the sign-in routes themselves).
  */
 function safeNext(value, reserved = []) {
   const s = String(value ?? '');
-  if (!/^\/(?![/\\])[^\s\\]*$/.test(s) || s.length > 512) return '/';
+  if (!/^\/(?![/\\])[\x21-\x5b\x5d-\x7e]*$/.test(s) || s.length > 512 || !isCleanTarget(s)) return '/';
   return reserved.some((prefix) => s === prefix || s.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`) || s.startsWith(`${prefix}?`)) ? '/' : s;
 }
 
@@ -114,6 +150,6 @@ function cookie(name, value, maxAgeSeconds, { domain } = {}) {
 }
 
 module.exports = {
-  isLocal, isLocalFromElsewhere, clientIp, deviceOf, isPage, isReadFromOtherOrigin, isWriteAllowed, safeNext,
-  readCookie, cookie, hostName,
+  LOOPBACK_HOSTS, isLocal, isLocalFromElsewhere, clientIp, addressKey, isCleanTarget, deviceOf, isPage,
+  isReadFromOtherOrigin, isWriteAllowed, safeNext, readCookie, cookie, hostName,
 };

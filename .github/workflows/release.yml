@@ -2,36 +2,56 @@ name: Release
 on:
   push:
     tags: ['v*']
-permissions:
-  contents: write
-  # a signed build provenance attestation for the tarball (gh attestation verify)
-  id-token: write
-  attestations: write
-  artifact-metadata: write
+# every job says what it needs; nothing else
+permissions: {}
 concurrency:
   group: release-${{ github.ref }}
 jobs:
-  release:
+  # tests and packs with read access only: it runs the test suite and tools fetched by npx, so it gets no token
+  # that can publish or sign anything
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Notes from CHANGELOG.md (the tag must be the version in package.json)
-        run: node scripts/release-notes.mjs "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+        run: mkdir -p "$RUNNER_TEMP/dist" && node scripts/release-notes.mjs "$GITHUB_REF_NAME" > "$RUNNER_TEMP/dist/notes.md"
       - run: npm test
       - run: npm run lint
       - run: npm run test:types
       - run: npm run check:public
       - name: Package
-        run: npm pack --pack-destination "$RUNNER_TEMP"
-      - name: Provenance of the tarball
-        uses: actions/attest@v4
+        run: npm pack --pack-destination "$RUNNER_TEMP/dist"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          subject-path: ${{ runner.temp }}/*.tgz
+          name: release
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+  # signs and publishes the tarball the build job made; runs no code from the repository
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # a signed build provenance attestation for the tarball (gh attestation verify), and npm's trusted publishing
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release
+          path: dist
+      - name: Provenance of the tarball
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.tgz
       # by trusted publishing: npm takes this workflow's identity, there is no token, and npm records
       # where the tarball was built. It is the same file as the release's. A re-run skips it once published.
       - name: npm (only when the repository variable NPM_PUBLISH is true)
@@ -40,11 +60,12 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           if [ -n "$(npm view "tunnel-sso@$version" version 2>/dev/null)" ]; then echo "tunnel-sso@$version is on npm already"; exit 0; fi
           npm install -g npm@^11.5.1
-          npm publish "$RUNNER_TEMP/tunnel-sso-$version.tgz" --provenance --access public ${{ contains(github.ref_name, '-') && '--tag next' || '' }}
+          npm publish "dist/tunnel-sso-$version.tgz" --provenance --access public ${{ contains(github.ref_name, '-') && '--tag next' || '' }}
       - name: GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
-          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/*.tgz
-          --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
+          gh release create "$GITHUB_REF_NAME" dist/*.tgz
+          --repo "$GITHUB_REPOSITORY"
+          --title "$GITHUB_REF_NAME" --notes-file dist/notes.md --verify-tag
           ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}

@@ -3,29 +3,35 @@
 // check the setup. Section 8 of docs/spec.md. Exit codes: 0 ok, 1 a check failed or a command was refused, 2 usage.
 
 const fs = require('node:fs');
+const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { CONFIG_FILE, ID, checkConfig, loadConfig } = require('./config');
-const { accountStore, checkUser, checkPassword } = require('./accounts');
+const { accountStore, lockStore, checkUser, checkPassword } = require('./accounts');
 const { openHubDb } = require('./hub');
+const { LOOPBACK_HOSTS, addressKey } = require('./request');
 const usage = require('./usage');
 const { newToken, isToken, writeFileAtomic, closest } = require('./util');
 
-const COMMANDS = ['init', 'app', 'password', 'accounts', 'sessions', 'revoke', 'usage', 'cloudflared', 'doctor', 'help'];
+const COMMANDS = ['init', 'app', 'password', 'accounts', 'sessions', 'revoke', 'unlock', 'usage', 'cloudflared', 'doctor', 'help'];
 
 const HELP = `tunnel-sso: one login for the web apps behind your Cloudflare Tunnel
 
-  tunnel-sso init <dir> --name <name> --hub <id>=<origin> --internal <url> [--title <text>]
-  tunnel-sso app add <dir> <id> <origin> [--accounts a,b] [--title <text>]
+  tunnel-sso init <dir> --name <name> --hub <id>=<origin> --internal <url> [--title <text>] [--insecure]
+  tunnel-sso app add <dir> <id> <origin> [--accounts a,b] [--title <text>] [--insecure]
   tunnel-sso app remove <dir> <id>
   tunnel-sso password <dir> <user>          the password comes from stdin (asked twice on a terminal)
   tunnel-sso accounts <dir> [--add <user>] [--remove <user>]
   tunnel-sso sessions <dir>
   tunnel-sso revoke <dir> [<user>]
-  tunnel-sso usage (--dir <dir> | --db <file>) [--user <u>] [--app <id>] [--days 30] [--writes] [--json]
+  tunnel-sso unlock <dir> [<ip>]            lifts the lock of an address (or all) after too many wrong passwords
+  tunnel-sso usage [<dir> | --db <file>] [--user <u>] [--app <id>] [--days 30] [--writes] [--json]
   tunnel-sso cloudflared <dir> [--tunnel <name>]
-  tunnel-sso doctor <dir> [--cloudflared <config.yml>]
+  tunnel-sso doctor <dir> [--cloudflared <config.yml>] [--insecure]
+
+  --insecure allows http:// origins on loopback and *.localhost names, for a demo or a test; the hub and the
+  apps then need insecureOrigins: true.
 `;
 
 class UsageError extends Error {}
@@ -61,9 +67,12 @@ function readRaw(dir) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-/** Checks the edited configuration before saving it: the CLI never writes one the hub would refuse. */
-function saveRaw(dir, raw) {
-  checkConfig(raw, { dir, insecureOrigins: true });
+/**
+ * Checks the edited configuration before saving it: the CLI never writes one the hub would refuse. A command that
+ * adds an origin (init, app add) allows http:// only with --insecure; the others do not touch the origins.
+ */
+function saveRaw(dir, raw, { insecure = true } = {}) {
+  checkConfig(raw, { dir, insecureOrigins: insecure });
   writeFileAtomic(path.join(dir, CONFIG_FILE), `${JSON.stringify(raw, null, 2)}\n`, 0o644);
 }
 
@@ -77,7 +86,7 @@ function writeSecret(dir, id) {
 // ── commands ─────────────────────────────────────────────────────────────────
 
 function init(args, out) {
-  const { positional: [dir], options } = parse(args, { name: 'value', hub: 'value', internal: 'value', title: 'value', accounts: 'value' });
+  const { positional: [dir], options } = parse(args, { name: 'value', hub: 'value', internal: 'value', title: 'value', accounts: 'value', insecure: 'boolean' });
   need(dir, '<dir>');
   const name = need(options.name, '--name');
   const hubSpec = need(options.hub, '--hub <id>=<origin>');
@@ -91,22 +100,23 @@ function init(args, out) {
     apps: {},
   };
   if (fs.existsSync(path.join(dir, CONFIG_FILE))) throw new Refused(`${path.join(dir, CONFIG_FILE)} already exists`);
-  fs.mkdirSync(dir, { recursive: true });
-  saveRaw(dir, raw);
+  checkConfig(raw, { dir, insecureOrigins: !!options.insecure });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  saveRaw(dir, raw, { insecure: !!options.insecure });
   out(`created ${path.join(dir, CONFIG_FILE)}\nnext, for each account: tunnel-sso accounts ${dir} --add <user>, then tunnel-sso password ${dir} <user>\nand for each app: tunnel-sso app add ${dir} <id> <origin>`);
 }
 
 function appCommand(args, out) {
   const [sub, ...rest] = args;
   if (sub === 'add') {
-    const { positional: [dir, id, origin], options } = parse(rest, { accounts: 'value', title: 'value' });
+    const { positional: [dir, id, origin], options } = parse(rest, { accounts: 'value', title: 'value', insecure: 'boolean' });
     need(dir, '<dir>'); need(id, '<id>'); need(origin, '<origin>');
     if (!ID.test(id)) throw new UsageError(`"${id}" is not a valid app id (a-z, 0-9, dash; up to 32)`);
     const raw = readRaw(dir);
     raw.apps = raw.apps || {};
-    if (raw.apps[id]) throw new Refused(`app "${id}" already exists`);
+    if (Object.hasOwn(raw.apps, id)) throw new Refused(`app "${id}" already exists`);
     raw.apps[id] = { origin, ...(list(options.accounts) ? { accounts: list(options.accounts) } : {}), ...(options.title ? { title: options.title } : {}) };
-    saveRaw(dir, raw);
+    saveRaw(dir, raw, { insecure: !!options.insecure });
     writeSecret(dir, id);
     return out(`added ${id} (${origin}); its secret is ${path.join(dir, 'apps', id, 'secret')}\nrestart the hub so it knows the app`);
   }
@@ -114,23 +124,44 @@ function appCommand(args, out) {
     const { positional: [dir, id] } = parse(rest, {});
     need(dir, '<dir>'); need(id, '<id>');
     const raw = readRaw(dir);
-    if (!raw.apps || !raw.apps[id]) throw new Refused(`app "${id}" is not in the installation`);
-    delete raw.apps[id];
-    saveRaw(dir, raw);
-    fs.rmSync(path.join(dir, 'apps', id), { recursive: true, force: true });
-    const db = openHubDb(dir);
-    try { db.prepare('DELETE FROM app_session WHERE app = ?').run(id); db.prepare('DELETE FROM code WHERE app = ?').run(id); } finally { db.close(); }
-    return out(`removed ${id}, its secret and its sessions; restart the hub`);
+    const configured = !!raw.apps && Object.hasOwn(raw.apps, id);
+    const folder = path.join(dir, 'apps', id);
+    if (!configured && !fs.existsSync(folder)) {
+      const near = closest(id, Object.keys(raw.apps || {}));
+      throw new Refused(`app "${id}" is not in the installation${near ? ` (did you mean "${near}"?)` : ''}`);
+    }
+    // the sessions first, then the folder, then the configuration: a step that fails leaves the app listed, and
+    // running the command again finishes the job
+    if (fs.existsSync(path.join(dir, 'hub.db'))) {
+      const db = openHubDb(dir);
+      try { db.prepare('DELETE FROM app_session WHERE app = ?').run(id); db.prepare('DELETE FROM code WHERE app = ?').run(id); } finally { db.close(); }
+    }
+    let left = null;
+    try { fs.rmSync(folder, { recursive: true, force: true, maxRetries: 3 }); } catch (err) { left = err; }
+    if (configured) { delete raw.apps[id]; saveRaw(dir, raw); }
+    if (left) {
+      out(`removed ${id} and its sessions; ${folder} could not be deleted (${left.code || left.message}): stop the app and delete it, or run this again`);
+    } else {
+      out(`removed ${id}, its secret and its sessions; restart the hub`);
+    }
+    return undefined;
   }
   throw new UsageError(`app takes add or remove${sub ? `, not "${sub}"` : ''}`);
 }
 
-/** The password: from a terminal, typed twice without echo; otherwise the first line of stdin. */
+/**
+ * The password: from a terminal, typed twice without echo; otherwise the first line of stdin, which may come twice
+ * (the same answer to both questions). A password never holds a line break.
+ */
 async function readPassword(stdin, out) {
   if (!stdin.isTTY) {
     let text = '';
     for await (const chunk of stdin) text += chunk;
-    return text.replace(/\r?\n$/, '');
+    const lines = text.replace(/\r?\n$/, '').split(/\r?\n/);
+    if (lines.length > 2) throw new Refused('stdin has more than two lines: give the password on one line (or the same line twice)');
+    if (lines.length === 2 && lines[0] !== lines[1]) throw new Refused('the two lines of stdin differ');
+    if (/[\r\n]/.test(lines[0])) throw new Refused('a password cannot hold a line break');
+    return lines[0];
   }
   const ask = (prompt) => new Promise((resolve, reject) => {
     out(prompt, { newline: false });
@@ -190,6 +221,11 @@ function accountsCommand(args, out) {
     out(`${options.add} added; restart the hub and the apps so they know it${accounts.users().includes(options.add) ? '' : `, and set a password: tunnel-sso password ${dir} ${options.add}`}`);
   }
   if (options.remove) {
+    const known = [...new Set([...raw.accounts, ...accounts.users()])];
+    if (!known.includes(options.remove)) {
+      const near = closest(options.remove, known);
+      throw new Refused(`"${options.remove}" is not an account here${near ? ` (did you mean "${near}"?)` : ''}`);
+    }
     raw.accounts = raw.accounts.filter((u) => u !== options.remove);
     for (const a of Object.values(raw.apps || {})) if (Array.isArray(a.accounts)) a.accounts = a.accounts.filter((u) => u !== options.remove);
     saveRaw(dir, raw);
@@ -216,6 +252,15 @@ function sessions(args, out) {
   if (!list.length) return out('nobody is signed in');
   out(`${'user'.padEnd(16)}${'device'.padEnd(10)}${'ip'.padEnd(40)}since (UTC)`);
   for (const s of list) out(`${s.user.padEnd(16)}${String(s.device || '-').padEnd(10)}${String(s.ip || '-').padEnd(40)}${stamp(s.created)}`);
+}
+
+function unlock(args, out) {
+  const { positional: [dir, ip] } = parse(args, {});
+  need(dir, '<dir>');
+  readRaw(dir);
+  const lifted = lockStore(path.join(dir, 'accounts.locks.json'), { log: () => {} }).unlock(ip ? addressKey(ip) : null);
+  out(ip ? `${lifted ? 'lifted the lock' : 'no lock'} on ${addressKey(ip)}; the hub sees it at the next sign-in`
+    : `${lifted} lock(s) lifted, and every counter cleared; the hub sees it at the next sign-in`);
 }
 
 function revoke(args, out) {
@@ -280,14 +325,17 @@ function writeList(rows, now = Date.now()) {
 }
 
 function usageCommand(args, out, { now = Date.now() } = {}) {
-  const { options } = parse(args, { dir: 'value', db: 'value', user: 'value', account: 'value', app: 'value', days: 'value', writes: 'boolean', json: 'boolean' });
+  const { positional, options } = parse(args, { dir: 'value', db: 'value', user: 'value', account: 'value', app: 'value', days: 'value', writes: 'boolean', json: 'boolean' });
+  if (positional.length > 1) throw new UsageError(`usage takes one installation directory, not ${positional.length}`);
+  const dir = positional[0] || options.dir;
   let db = options.db;
-  if (!db && options.dir) {
-    const config = loadConfig(options.dir, { insecureOrigins: true });
+  if (db && dir) throw new UsageError('usage takes an installation directory or --db, not both');
+  if (!db && dir) {
+    const config = loadConfig(dir, { insecureOrigins: true });
     if (!config.usage) throw new Refused('this installation does not log usage ("usage": false)');
     db = config.usage.db;
   }
-  if (!db) throw new UsageError('usage needs --dir <installation> or --db <file>');
+  if (!db) throw new UsageError('usage needs an installation directory or --db <file>');
   const user = options.user || options.account || null;
   const days = options.days === undefined ? 30 : Number(options.days);
   if (!Number.isFinite(days) || days < 0) throw new UsageError('--days takes a number of days');
@@ -301,6 +349,11 @@ function usageCommand(args, out, { now = Date.now() } = {}) {
     return out(options.json ? JSON.stringify(rows, null, 2) : lastTable(rows, now));
   }
   const rows = usage.visits({ db, user, app: options.app || null, days, now });
+  if (!rows.length && !options.json && (user || options.app)) {
+    const seen = usage.last({ db });
+    const hint = (value, names) => { const near = value && !names.includes(value) ? closest(value, names) : null; return near ? ` (did you mean "${near}"?)` : ''; };
+    return out(`no visits in that period${hint(user, [...new Set(seen.map((r) => r.user))])}${hint(options.app, [...new Set(seen.map((r) => r.app))])}`);
+  }
   return out(options.json ? JSON.stringify(rows, null, 2) : visitList(rows, now));
 }
 
@@ -340,13 +393,40 @@ const tryConnect = (host, port, ms = 700) => new Promise((resolve) => {
   socket.once('error', () => end(false));
 });
 
-async function doctor(args, out, { fetchImpl = globalThis.fetch } = {}) {
-  const { positional: [dir], options } = parse(args, { cloudflared: 'value' });
+/** A GET straight to a local port, with the headers of our choosing (Host among them), as the tunnel would send it. */
+function probe(base, target, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(target, base);
+    const req = http.get({ host: u.hostname.replace(/^\[|\]$/g, ''), port: u.port || 80, path: u.pathname + u.search, headers, timeout: 3000 }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { if (text.length < 65536) text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, location: String(res.headers.location || ''), text }));
+    });
+    req.on('timeout', () => req.destroy(Object.assign(new Error('no answer in 3 s'), { code: 'ETIMEDOUT' })));
+    req.on('error', reject);
+  });
+}
+
+/** What the Cloudflare edge adds to a request for `host`: protect() treats the probe as coming from outside. */
+const throughTheTunnel = (host) => ({
+  host, 'cf-ray': 'tunnel-sso-doctor', 'cf-connecting-ip': '192.0.2.1', 'x-forwarded-proto': 'https', 'user-agent': 'tunnel-sso doctor',
+  accept: 'text/html', 'sec-fetch-site': 'none', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document',
+});
+
+const PROBE_PATH = '/tunnel-sso-doctor';
+const why = (err) => (err.cause ? err.cause.code || err.cause.message : err.code || err.message);
+
+async function doctor(args, out) {
+  const { positional: [dir], options } = parse(args, { cloudflared: 'value', insecure: 'boolean' });
   need(dir, '<dir>');
   let failed = 0;
   const report = (ok, text) => { if (!ok) failed++; out(`${ok ? 'ok  ' : 'FIX '} ${text}`); };
   let config;
-  try { config = loadConfig(dir); report(true, `${CONFIG_FILE} is valid (${Object.keys(config.apps).length} app(s))`); } catch (err) {
+  try {
+    config = loadConfig(dir, { insecureOrigins: !!options.insecure });
+    report(true, `${CONFIG_FILE} is valid (${Object.keys(config.apps).length} app(s))`);
+  } catch (err) {
     report(false, err.message);
     throw new Refused(`${failed} check(s) failed`);
   }
@@ -358,26 +438,36 @@ async function doctor(args, out, { fetchImpl = globalThis.fetch } = {}) {
     const mode = fs.statSync(file).mode & 0o777;
     report(process.platform === 'win32' || (mode & 0o077) === 0, `the secret of ${id} ${process.platform === 'win32' ? 'exists' : `has mode ${mode.toString(8)} (0600 expected)`}`);
   }
+  const hubHost = new URL(config.hub.origin).host;
   try {
-    const r = await fetchImpl(`${config.hub.internal}/signin`, { redirect: 'manual', signal: AbortSignal.timeout(3000) });
-    await r.body?.cancel();
-    report(r.status === 200, r.status === 200 ? `the hub answers at ${config.hub.internal}`
+    const r = await probe(config.hub.internal, '/signin');
+    const form = r.status === 200 && /name="password"/.test(r.text);
+    report(form, form ? `the hub answers at ${config.hub.internal}`
       : `something answers at ${config.hub.internal}/signin with ${r.status}, not the hub's sign-in page: is the hub app running there?`);
+    const guarded = await probe(config.hub.internal, PROBE_PATH, throughTheTunnel(hubHost));
+    const ok = guarded.status === 303 && guarded.location.startsWith('/signin');
+    report(ok, ok ? `the hub's own pages ask for sign-in` : `the hub's app answers ${PROBE_PATH} through the tunnel with ${guarded.status}, not a redirect to /signin: is its handler wrapped in hub.protect()?`);
   } catch (err) {
-    report(false, `the hub does not answer at ${config.hub.internal}: ${err.cause ? err.cause.code || err.cause.message : err.message}`);
+    report(false, `the hub does not answer at ${config.hub.internal}: ${why(err)}`);
   }
   const ports = new Set([Number(new URL(config.hub.internal).port || 80)]);
   if (options.cloudflared) {
     const ingress = ingressOf(fs.readFileSync(options.cloudflared, 'utf8'));
     for (const [id, origin] of [[config.hub.id, config.hub.origin], ...Object.entries(config.apps).map(([id, a]) => [id, a.origin])]) {
-      const service = ingress.get(new URL(origin).hostname);
-      if (!service) { report(false, `${id}: no ingress for ${new URL(origin).hostname} in ${options.cloudflared}`); continue; }
+      const host = new URL(origin).hostname;
+      const service = ingress.get(host);
+      if (!service) { report(false, `${id}: no ingress for ${host} in ${options.cloudflared}`); continue; }
       let u = null;
       try { u = new URL(service); } catch { /* reported below */ }
-      const loopback = u && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname) && u.protocol === 'http:';
-      report(!!loopback, `${id}: ${new URL(origin).hostname} -> ${service}${loopback ? '' : ' (should be http:// on loopback)'}`);
-      if (loopback) ports.add(Number(u.port || 80));
+      const loopback = u && LOOPBACK_HOSTS.includes(u.hostname) && u.protocol === 'http:';
+      report(!!loopback, `${id}: ${host} -> ${service}${loopback ? '' : ' (should be http:// on loopback)'}`);
+      if (!loopback) continue;
+      ports.add(Number(u.port || 80));
+      if (id === config.hub.id) continue;
+      report(...await probeApp(id, u.origin, new URL(origin).host));
     }
+  } else if (Object.keys(config.apps).length) {
+    out(`skip  the apps: give --cloudflared <config.yml> to check that each one asks for sign-in`);
   }
   const addresses = Object.values(os.networkInterfaces()).flat().filter((i) => i && !i.internal && i.family === 'IPv4').map((i) => i.address);
   const probes = await Promise.all([...ports].map(async (port) => {
@@ -388,11 +478,29 @@ async function doctor(args, out, { fetchImpl = globalThis.fetch } = {}) {
     report(!open.length, open.length ? `port ${port} answers on ${open.join(', ')}: listen on 127.0.0.1 only, or the network reaches the app around the tunnel` : `port ${port} answers on loopback only`);
   }
   if (failed) throw new Refused(`${failed} check(s) failed`);
+
+  /** An app behind its ingress: a page asks for sign-in, and the sign-in goes to this hub for this app. */
+  async function probeApp(id, base, host) {
+    try {
+      const page = await probe(base, PROBE_PATH, throughTheTunnel(host));
+      if (!(page.status === 303 && page.location.startsWith('/signin'))) {
+        return [false, `${id}: ${host}${PROBE_PATH} answers ${page.status} through the tunnel, not a redirect to /signin: is its handler wrapped in app.protect()?`];
+      }
+      const start = await probe(base, '/signin', throughTheTunnel(host));
+      let to = null;
+      try { to = new URL(start.location); } catch { /* reported below */ }
+      const right = start.status === 303 && to && to.origin === config.hub.origin && to.pathname === '/sso/authorize' && to.searchParams.get('client_id') === id;
+      return [right, right ? `${id} asks for sign-in and sends it to the hub`
+        : `${id}: /signin answers ${start.status}${start.location ? ` to ${start.location.slice(0, 80)}` : ''}, not this hub's /sso/authorize for ${id}: is the app started with id "${id}" and this installation?`];
+    } catch (err) {
+      return [false, `${id} does not answer at ${base}: ${why(err)}`];
+    }
+  }
 }
 
 // ── entry ────────────────────────────────────────────────────────────────────
 
-async function main(argv, { out = (line, o = {}) => process.stdout.write(`${line}${o.newline === false ? '' : '\n'}`), err = (line) => process.stderr.write(`${line}\n`), stdin = process.stdin, now, fetchImpl } = {}) {
+async function main(argv, { out = (line, o = {}) => process.stdout.write(`${line}${o.newline === false ? '' : '\n'}`), err = (line) => process.stderr.write(`${line}\n`), stdin = process.stdin, now } = {}) {
   const [command, ...args] = argv;
   try {
     switch (command) {
@@ -402,9 +510,10 @@ async function main(argv, { out = (line, o = {}) => process.stdout.write(`${line
       case 'accounts': accountsCommand(args, out); break;
       case 'sessions': sessions(args, out); break;
       case 'revoke': revoke(args, out); break;
+      case 'unlock': unlock(args, out); break;
       case 'usage': usageCommand(args, out, { now }); break;
       case 'cloudflared': cloudflared(args, out); break;
-      case 'doctor': await doctor(args, out, { fetchImpl }); break;
+      case 'doctor': await doctor(args, out); break;
       case undefined: case 'help': case '--help': case '-h': out(HELP.trimEnd()); break;
       default: {
         const near = closest(command, COMMANDS);

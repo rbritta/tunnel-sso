@@ -91,22 +91,25 @@ test('after a restart, the process continues a visit that ended less than 30 min
   assert.equal(rows[0].requests, 2);
 });
 
-test('a write row when the response finishes, with status, duration and detail', () => {
+test('a write row when the response ends, with status, duration and detail; a client that left gets no status', () => {
   const now = clock();
   const db = path.join(tempDir(), 'usage.db');
   const log = usage.loggerFor(db, { now, log: () => {} });
   try {
-    const res = new EventEmitter();
-    res.statusCode = 201;
+    const res = Object.assign(new EventEmitter(), { statusCode: 201, writableFinished: true });
     log.track({ installation: 'family', app: 'recipes', user: 'ana', req: fakeReq('/save', { method: 'POST', page: false }), res, page: false, path: '/save?x=1' });
     now.advance(42);
-    res.emit('finish');
-    const [w] = usage.writes({ db, days: 1, now: now() });
+    res.emit('close');
+    const left = Object.assign(new EventEmitter(), { statusCode: 200, writableFinished: false });
+    log.track({ installation: 'family', app: 'recipes', user: 'ana', req: fakeReq('/save', { method: 'POST', page: false }), res: left, page: false, path: '/save' });
+    left.emit('close');
+    const [gone, w] = usage.writes({ db, days: 1, now: now() });
     assert.equal(w.method, 'POST');
     assert.equal(w.path, '/save?x=1');
     assert.equal(w.status, 201);
     assert.equal(w.ms, 42);
     assert.equal(w.detail, null);
+    assert.equal(gone.status, null, 'the write is still audited');
   } finally { log.close(); }
 });
 
@@ -126,8 +129,94 @@ test('a log that cannot be written never fails the request, and says so at most 
   } finally { await f.stop(); }
 });
 
-test('a log written by a newer version is refused', () => {
+test('a log written by a newer version is refused before anything changes it, and the readers refuse it too', () => {
   const db = path.join(tempDir(), 'usage.db');
-  usage.openLog(db).exec("UPDATE meta SET value = '99' WHERE key = 'version'");
-  assert.throws(() => usage.openLog(db), /newer tunnel-sso/);
+  const { DatabaseSync } = require('node:sqlite');
+  const newer = new DatabaseSync(db);
+  newer.exec("PRAGMA journal_mode = DELETE; CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('version', '2'); CREATE TABLE visit (id INTEGER PRIMARY KEY, other TEXT);");
+  newer.close();
+  const before = fs.readFileSync(db);
+  assert.throws(() => usage.openLog(db), /newer tunnel-sso \(log version 2; this one knows 1\)/);
+  assert.ok(fs.readFileSync(db).equals(before), 'never altered');
+  assert.equal(fs.existsSync(`${db}-wal`), false, 'not even switched to WAL');
+  assert.throws(() => usage.last({ db }), /newer tunnel-sso/);
+  assert.throws(() => usage.visits({ db }), /newer tunnel-sso/);
+});
+
+test('the last visit is the one with the latest request, whatever the device', () => {
+  const now = clock();
+  const db = path.join(tempDir(), 'usage.db');
+  const log = usage.loggerFor(db, { now, log: () => {} });
+  try {
+    const t = (ua) => log.track({ installation: 'family', app: 'recipes', user: 'ana', req: fakeReq('/', { ua }), page: true, path: '/' });
+    t('Mozilla/5.0 (iPhone)'); // 09:00 on the phone
+    now.advance(5 * 60000);
+    t('Mozilla/5.0 (Windows NT 10.0)'); // 09:05 on the PC, once
+    for (let i = 0; i < 10; i++) { now.advance(5 * 60000); t('Mozilla/5.0 (iPhone)'); } // the phone goes on to 09:55
+    log.flush();
+    const [row] = usage.last({ db });
+    assert.equal(row.device, 'iPhone');
+    assert.equal(row.last, new Date(now()).toISOString());
+  } finally { log.close(); }
+});
+
+test('a file locked by another process never makes a request wait: the rows wait in memory and go in order', async () => {
+  const now = clock();
+  const db = path.join(tempDir(), 'usage.db');
+  const log = usage.loggerFor(db, { now, log: () => {} });
+  const { DatabaseSync } = require('node:sqlite');
+  try {
+    const t = (url) => log.track({ installation: 'family', app: 'recipes', user: 'ana', req: fakeReq(url), page: true, path: url });
+    t('/first');
+    const other = new DatabaseSync(db);
+    other.exec('BEGIN IMMEDIATE'); // another process holds the write lock
+    const started = performance.now();
+    for (let i = 0; i < 20; i++) { now.advance(1000); t(`/p${i}`); }
+    assert.ok(performance.now() - started < 500, `${Math.round(performance.now() - started)} ms for 20 requests`);
+    other.exec('COMMIT');
+    other.close();
+    await new Promise((r) => setTimeout(r, usage.RETRY_MS + 300));
+    const [visit] = usage.visits({ db, days: 1, now: now(), pages: 50 });
+    assert.equal(visit.pages, 21);
+    assert.deepEqual(visit.pageList.map((p) => p.path), ['/first', ...Array.from({ length: 20 }, (_, i) => `/p${i}`)]);
+  } finally { log.close(); }
+});
+
+test('close() writes what was kept in memory and lets the file go; a handle closes only its share', () => {
+  const now = clock();
+  const dir = tempDir();
+  const db = path.join(dir, 'usage.db');
+  const a = usage.loggerFor(db, { now, log: () => {} });
+  const b = usage.loggerFor(db, { now, log: () => {} });
+  a.track({ installation: 'family', app: 'recipes', user: 'ana', req: fakeReq('/'), page: true, path: '/' });
+  now.advance(5000);
+  a.track({ installation: 'family', app: 'recipes', user: 'ana', req: fakeReq('/data', { page: false }), page: false, path: '/data' });
+  a.close();
+  assert.equal(usage.visits({ db, days: 1, now: now() })[0].requests, 2, 'the poll kept in memory was written');
+  b.track({ installation: 'family', app: 'budget', user: 'ana', req: fakeReq('/'), page: true, path: '/' });
+  a.track({ installation: 'family', app: 'budget', user: 'bob', req: fakeReq('/'), page: true, path: '/' }); // closed: ignored
+  b.close();
+  assert.deepEqual(usage.last({ db }).map((r) => `${r.app}/${r.user}`), ['budget/ana', 'recipes/ana']);
+  fs.rmSync(dir, { recursive: true, force: true }); // nothing holds the file any more (on Windows too)
+  assert.equal(fs.existsSync(dir), false);
+});
+
+test('the log keeps the path without the query string unless usage.query is true; the file is 0600', async () => {
+  for (const query of [false, true]) {
+    const dir = tempDir();
+    const f = await family({ dir, usage: { db: path.join(dir, 'usage.db'), query } });
+    try {
+      const b = browser();
+      await b.signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
+      await b.open(`${f.origin('recipes')}/search?q=private`);
+      await b.request(`${f.origin('recipes')}/save?draft=1`, { method: 'POST', navigate: false, site: 'same-origin', headers: { origin: f.origin('recipes'), 'content-type': 'application/json' }, body: '{}' });
+      await new Promise((r) => setTimeout(r, 50));
+      const [visit] = usage.visits({ db: f.config.usage.db, app: 'recipes', days: 1 });
+      const [write] = usage.writes({ db: f.config.usage.db, days: 1 });
+      assert.deepEqual([visit.pageList.map((p) => p.path), write.path], query ? [['/search?q=private'], '/save?draft=1'] : [['/search'], '/save']);
+      if (process.platform !== 'win32') {
+        for (const file of ['usage.db', 'hub.db', 'apps/recipes/client.db']) assert.equal(fs.statSync(path.join(dir, file)).mode & 0o777, 0o600, file);
+      }
+    } finally { await f.stop(); }
+  }
 });

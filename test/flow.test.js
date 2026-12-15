@@ -6,12 +6,29 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
-const { browser, clock } = require('./helpers');
+const { DatabaseSync } = require('node:sqlite');
+const { browser, clock, tempDir } = require('./helpers');
 const { family, PASSWORDS } = require('./setup');
 const { accountStore } = require('../src/accounts');
 const { challengeOf, newToken } = require('../src/util');
 
 const json = (r) => JSON.parse(r.text);
+
+/**
+ * Says the installation moved to its current cookie names at `t`: the sessions made before then are the ones a
+ * previous name may carry (the hub and each app keep that moment in their database).
+ */
+function movedAt(dir, t, { hub = [], apps = {} }) {
+  const seed = (file, names) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const db = new DatabaseSync(file);
+    db.exec('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    for (const n of names) db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(`previous since ${n}`, String(t));
+    db.close();
+  };
+  seed(path.join(dir, 'hub.db'), hub);
+  for (const [id, names] of Object.entries(apps)) seed(path.join(dir, 'apps', id, 'client.db'), names);
+}
 
 /** A POST with a Host header of our choosing (fetch does not let a caller set Host). */
 function rawStatus(port, pathName, headers, body) {
@@ -53,8 +70,9 @@ test('cookies: __Host- names, Secure, HttpOnly, SameSite=Lax, no Domain, and HST
     const r = await b.request(`${f.origin('diet')}/signin`, { method: 'POST', site: 'same-origin', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: f.origin('diet') }, body: `user=ana&password=${encodeURIComponent(PASSWORDS.ana)}` });
     assert.equal(r.status, 303);
     const set = r.headers.getSetCookie();
-    assert.equal(set.length, 1);
+    assert.equal(set.length, 2);
     assert.match(set[0], /^__Host-family-hub=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=31536000; Secure; HttpOnly; SameSite=Lax$/);
+    assert.match(set[1], /^__Host-family-device=ana\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}; Path=\/; Max-Age=31536000; Secure; HttpOnly; SameSite=Lax$/, 'the device cookie');
     assert.equal(r.headers.get('strict-transport-security'), 'max-age=31536000');
     const page = await b.open(`${f.origin('recipes')}/`);
     assert.equal(page.status, 200);
@@ -331,8 +349,12 @@ test('two installations: a cookie or a secret of one is useless at the other, an
   } finally { await a.stop(); await b.stop(); }
 });
 
-test('renamed cookies: a request with only the previous name gets in and receives the new one', async () => {
-  const f = await family({ cookies: { hub: '__Host-family-root', app: '__Host-{app}-sess', previous: { hub: ['__Host-family-hub', { name: '__Secure-family', domain: 'example.com' }], app: ['__Host-{app}-family'] } } });
+const RENAMED = { hub: '__Host-family-root', app: '__Host-{app}-sess', previous: { hub: ['__Host-family-hub', { name: '__Secure-family', domain: 'example.com' }], app: ['__Host-{app}-family'] } };
+
+test('renamed cookies: a session from before the move gets in under the previous name and moves to a new token', async () => {
+  const dir = tempDir();
+  movedAt(dir, Date.now() + 86400000, { hub: ['__Host-family-hub', '__Secure-family'], apps: { recipes: ['__Host-recipes-family'] } });
+  const f = await family({ dir, cookies: RENAMED });
   try {
     const b = browser();
     // sign in, then rename the cookies as an older deployment would have named them
@@ -345,31 +367,55 @@ test('renamed cookies: a request with only the previous name gets in and receive
     b.setCookie(f.origin('diet'), '__Secure-family', hubToken);
     b.setCookie(f.origin('recipes'), '__Host-recipes-family', appToken);
 
-    const hubPage = await b.request(`${f.origin('diet')}/`);
+    const [hubPage, inFlight] = await Promise.all([b.request(`${f.origin('diet')}/`), b.request(`${f.origin('diet')}/`)]);
     assert.equal(hubPage.status, 200);
     const set = hubPage.headers.getSetCookie();
-    assert.ok(set.some((c) => c.startsWith(`__Host-family-root=${hubToken};`)), 'the new hub cookie, same token');
+    const fresh = b.cookie(f.origin('diet'), '__Host-family-root');
+    assert.ok(fresh && fresh !== hubToken, 'a new token under the new name: every subdomain could read the old one');
+    assert.ok(set.some((c) => c.startsWith(`__Host-family-root=${fresh};`)));
+    assert.ok(inFlight.headers.getSetCookie().some((c) => c.startsWith(`__Host-family-root=${fresh};`)), 'a request in flight gets the same new token');
     assert.ok(set.some((c) => /^__Secure-family=; Path=\/; Domain=example\.com; Max-Age=0/.test(c)), 'the old one deleted with its Domain');
-    assert.equal(b.cookie(f.origin('diet'), '__Host-family-root'), hubToken);
+    assert.equal(f.hub.accounts.sessions().length, 2, 'the old token lasts two more minutes');
 
     const appPage = await b.request(`${f.origin('recipes')}/`);
-    assert.equal(appPage.status, 200);
+    assert.equal(appPage.status, 200, 'the app session followed the new root');
     assert.equal(b.cookie(f.origin('recipes'), '__Host-recipes-sess'), appToken);
     assert.equal(b.cookie(f.origin('recipes'), '__Host-recipes-family'), undefined);
   } finally { await f.stop(); }
 });
 
+test('renamed cookies: a session made after the move, under a previous name, is ignored (a sibling subdomain planted it)', async () => {
+  const f = await family({ cookies: RENAMED });
+  try {
+    const b = browser();
+    await b.signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
+    await b.open(`${f.origin('recipes')}/`);
+    const hubToken = b.cookie(f.origin('diet'), '__Host-family-root');
+    const appToken = b.cookie(f.origin('recipes'), '__Host-recipes-sess');
+    const victim = browser();
+    victim.setCookie(f.origin('diet'), '__Secure-family', hubToken);
+    victim.setCookie(f.origin('recipes'), '__Host-recipes-family', appToken);
+    assert.equal((await victim.request(`${f.origin('diet')}/`)).status, 303, 'the hub: off to sign in');
+    assert.equal((await victim.request(`${f.origin('recipes')}/`)).status, 303, 'the app too');
+    assert.ok(f.logLines.some((l) => /created after the move .* ignored/.test(l)));
+  } finally { await f.stop(); }
+});
+
 test('a dead current cookie does not hide a live previous one', async () => {
-  const f = await family({ cookies: { hub: '__Host-family-root', previous: { hub: ['__Host-family-hub'] } } });
+  const dir = tempDir();
+  movedAt(dir, Date.now() + 86400000, { hub: ['__Host-family-hub'] });
+  const f = await family({ dir, cookies: { hub: '__Host-family-root', previous: { hub: ['__Host-family-hub'] } } });
   try {
     const b = browser();
     await b.signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
     const token = b.cookie(f.origin('diet'), '__Host-family-root');
+    const dead = newToken();
     b.clear(f.origin('diet'));
-    b.setCookie(f.origin('diet'), '__Host-family-root', newToken());
+    b.setCookie(f.origin('diet'), '__Host-family-root', dead);
     b.setCookie(f.origin('diet'), '__Host-family-hub', token);
     assert.equal((await b.request(`${f.origin('diet')}/`)).status, 200);
-    assert.equal(b.cookie(f.origin('diet'), '__Host-family-root'), token);
+    const now = b.cookie(f.origin('diet'), '__Host-family-root');
+    assert.ok(now !== dead && now !== token && /^[A-Za-z0-9_-]{43}$/.test(now));
   } finally { await f.stop(); }
 });
 
@@ -434,5 +480,122 @@ test('the pages speak the installation\'s language', async () => {
     assert.match(page.text, /Mot de passe<input/);
     const wrong = await b.signIn(f.origin('diet'), 'ana', 'not it at all');
     assert.match(wrong.text, /utilisateur ou le mot de passe est incorrect/);
+  } finally { await f.stop(); }
+});
+
+test('a return address outside printable ASCII becomes the root, after a right password too: no 500, no session left behind', async () => {
+  const f = await family();
+  try {
+    const b = browser();
+    const r = await b.request(`${f.origin('diet')}/signin`, { method: 'POST', site: 'same-origin', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: f.origin('diet') }, body: new URLSearchParams({ user: 'ana', password: PASSWORDS.ana, next: '/€' }).toString() });
+    assert.equal(r.status, 303);
+    assert.equal(r.location, '/');
+    assert.equal(f.hub.accounts.sessions().length, 1);
+    assert.equal((await b.request(`${f.origin('diet')}/signin?next=${encodeURIComponent('/%E6%97%A5')}`)).location, '/%E6%97%A5', 'percent-encoded, as protect() sends it, is fine');
+    assert.equal((await b.request(`${f.origin('recipes')}/signin?next=/日本`)).status, 303);
+  } finally { await f.stop(); }
+});
+
+test('brute force at the hub: attempts at once from one address are one at a time; an IPv6 /64 is one address', async () => {
+  const f = await family({ options: { wait: async () => {} } });
+  try {
+    const attacker = browser({ ip: '198.51.100.66' });
+    const results = await Promise.all(Array.from({ length: 12 }, (_, i) => attacker.signIn(f.origin('diet'), `user${i % 3}`, `wrong guess ${i}`)));
+    const statuses = results.map((r) => r.status);
+    assert.equal(statuses.filter((s) => s === 401).length, 1, statuses.join(' '));
+    assert.ok(results.filter((r) => r.status === 429).every((r) => r.headers.get('retry-after') === '3' && /Too many sign-ins right now/.test(r.text)));
+
+    for (let i = 1; i <= 5; i++) await browser({ ip: `2001:db8:1:2::${i}` }).signIn(f.origin('diet'), 'ana', `wrong ${i}`);
+    const neighbour = await browser({ ip: '2001:db8:1:2:ffff::1' }).signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
+    assert.equal(neighbour.status, 429, 'another address of the same /64 is locked too');
+  } finally { await f.stop(); }
+});
+
+test('brute force at the hub: a browser signed in before still gets in while the household address is locked', async () => {
+  const f = await family({ options: { wait: async () => {} } });
+  try {
+    const phone = browser({ ip: '203.0.113.7' });
+    assert.equal((await phone.signIn(f.origin('diet'), 'ana', PASSWORDS.ana)).status, 200);
+    assert.match(phone.cookie(f.origin('diet'), '__Host-family-device'), /^ana\./);
+    phone.jar.get(f.origin('diet')).delete('__Host-family-hub'); // signed out, the device cookie stays
+
+    const visitor = browser({ ip: '203.0.113.7' }); // the same Wi-Fi
+    for (let i = 0; i < 5; i++) await visitor.signIn(f.origin('diet'), 'ana', `wrong ${i}`);
+    assert.equal((await visitor.signIn(f.origin('diet'), 'ana', PASSWORDS.ana)).status, 429, 'the address is locked');
+    assert.equal((await phone.signIn(f.origin('diet'), 'ana', PASSWORDS.ana)).status, 200, 'the phone is not');
+    assert.equal((await phone.signIn(f.origin('diet'), 'bob', PASSWORDS.bob)).status, 429, 'its cookie is for ana only');
+
+    const forged = browser({ ip: '203.0.113.7' });
+    forged.setCookie(f.origin('diet'), '__Host-family-device', `ana.${'A'.repeat(22)}.${'B'.repeat(43)}`);
+    assert.equal((await forged.signIn(f.origin('diet'), 'ana', PASSWORDS.ana)).status, 429, 'a forged one is nobody');
+  } finally { await f.stop(); }
+});
+
+test('a password hashed with weaker parameters is hashed again at the next right sign-in', async () => {
+  const crypto = require('node:crypto');
+  const f = await family();
+  try {
+    const store = accountStore(f.dir);
+    const salt = crypto.randomBytes(16);
+    const key = crypto.scryptSync(PASSWORDS.ana, salt, 64, { N: 65536, r: 8, p: 1, maxmem: 256 * 1024 * 1024 });
+    store.file.update((d) => { d.users.ana = { ...d.users.ana, password: ['scrypt', 65536, 8, 1, salt.toString('base64url'), key.toString('base64url')].join('$') }; });
+    assert.equal((await browser().signIn(f.origin('diet'), 'ana', PASSWORDS.ana)).status, 200);
+    for (let i = 0; i < 50 && !/^scrypt\$131072\$/.test(store.passwordOf('ana')); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.match(store.passwordOf('ana'), /^scrypt\$131072\$/);
+    assert.equal(f.hub.accounts.sessions().length, 1, 'the new session stays');
+  } finally { await f.stop(); }
+});
+
+test('the hub down: an earlier answer stands at once; the hub gets one quick try, then none for 10 s; one check per token at a time', async () => {
+  const now = clock();
+  let calls = 0;
+  const sleeps = [];
+  const counting = (url, options) => { calls++; return fetch(url, options); };
+  const f = await family({ options: { now, fetch: counting, sleep: async (ms) => { sleeps.push(ms); } } });
+  try {
+    const b = browser();
+    await b.signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
+    await b.open(`${f.origin('recipes')}/`);
+    await f.hubServer.close();
+    now.advance(2 * 60000);
+    calls = 0;
+    const page = () => b.request(`${f.origin('recipes')}/`);
+    assert.equal((await page()).status, 200);
+    assert.deepEqual([calls, sleeps.length], [1, 0], 'one try, no retries');
+    now.advance(1000);
+    assert.equal((await page()).status, 200);
+    assert.equal(calls, 1, 'within 10 s of a failure, no call at all');
+    now.advance(10000);
+    const together = await Promise.all(Array.from({ length: 5 }, page));
+    assert.ok(together.every((r) => r.status === 200));
+    assert.equal(calls, 2, 'five requests at once, one check');
+
+    const stranger = browser();
+    stranger.setCookie(f.origin('recipes'), '__Host-recipes-family', newToken());
+    now.advance(1000);
+    const before = calls;
+    assert.equal((await stranger.request(`${f.origin('recipes')}/`)).status, 503, 'nothing vouches for a token never seen');
+    assert.deepEqual([calls - before, sleeps.length], [1, 0], 'and it does not wait for the retries either');
+  } finally { await f.stop(); }
+});
+
+test('close() ends a call to the hub in progress', async () => {
+  const now = clock();
+  let hang = false;
+  const hanging = (url, options) => (hang ? new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })) : fetch(url, options));
+  const f = await family({ options: { now, fetch: hanging } });
+  try {
+    const b = browser();
+    await b.signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
+    await b.open(`${f.origin('recipes')}/`);
+    now.advance(20 * 60000); // past the grace: a full check with retries
+    hang = true;
+    const started = performance.now();
+    const pending = b.request(`${f.origin('recipes')}/`);
+    await new Promise((r) => setTimeout(r, 100));
+    f.apps.recipes.close();
+    const r = await pending;
+    assert.equal(r.status, 503);
+    assert.ok(performance.now() - started < 2000, `${Math.round(performance.now() - started)} ms`);
   } finally { await f.stop(); }
 });

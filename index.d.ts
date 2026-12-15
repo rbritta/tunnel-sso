@@ -5,7 +5,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 
 /** Who a protected request belongs to, as `protect` sets it on `req.account`. */
 export interface Account {
-  /** The signed-in account, or null for the machine itself with no session. */
+  /**
+   * The signed-in account; null for the machine itself with no session (then `local` is true) and on a public path
+   * (then `local` is absent).
+   */
   user: string | null;
   /** Present and true when the request was born on this machine and did not come through the tunnel. */
   local?: true;
@@ -18,13 +21,22 @@ declare module 'node:http' {
   }
 }
 
-export type Handler = (req: IncomingMessage, res: ServerResponse) => unknown;
+/** A request as the handler behind `protect` sees it. */
+export type ProtectedRequest = IncomingMessage & {
+  /** Always set, except for a request that `onlyHost` passed through untouched. */
+  account: Account;
+};
+
+/** A `node:http` handler, or anything callable like one (an Express app). */
+export type Handler = (req: ProtectedRequest, res: ServerResponse) => unknown;
 
 export interface ProtectOptions {
   /** Paths (pathname only) served without any check: an icon, a manifest, a health check. */
   public?: RegExp[];
   /** When it returns false the request is passed through untouched (a server that also serves other hosts). */
   onlyHost?: (req: IncomingMessage) => boolean;
+  /** false: the machine's own requests sign in like anyone else's (no local door for this handler). Default true. */
+  local?: boolean;
 }
 
 /** Every word a person may see on the sign-in form and the notices. `{minutes}`, `{user}` and `{app}` are filled in. */
@@ -44,7 +56,12 @@ export interface Strings {
   unavailable: string;
   unavailableTitle: string;
   tryAgain: string;
-  signedOut: string;
+  /** The 500 when the sign-in machinery itself failed. */
+  signinFailed: string;
+  /** The 500 when the handler threw or rejected. */
+  failed: string;
+  /** The 400 for a path `protect` refuses to judge (`..`, a backslash, `//`). */
+  badPath: string;
 }
 
 /** The colors of those pages, as CSS colors. */
@@ -58,8 +75,23 @@ export interface Colors {
   error: string;
 }
 
-/** A cookie name a previous version of the apps used: a `__Host-` name, or a domain cookie with its domain. */
-export type PreviousCookie = string | { name: string; domain: string };
+/** A cookie name a previous version of the apps used: a name, or a domain cookie with its domain (to delete it). */
+export type PreviousCookie = string | { name: string; domain?: string };
+
+export interface HubFile { id: string; origin: string; internal: string; title?: string }
+export interface AppFile { origin: string; accounts?: string[]; title?: string }
+export interface UsageFile {
+  /** The log file, relative to the installation's directory. Default `usage.db`. */
+  db?: string;
+  /** Also log what follows `?` in each address. Default false. */
+  query?: boolean;
+}
+export interface CookiesFile {
+  hub?: string;
+  /** Must contain `{app}`, which becomes each app's id. */
+  app?: string;
+  previous?: { hub?: PreviousCookie[]; app?: PreviousCookie[] };
+}
 
 /** The fields of `tunnel-sso.json`. */
 export interface ConfigFile {
@@ -67,15 +99,22 @@ export interface ConfigFile {
   title?: string;
   icon?: string;
   accounts?: string[];
-  hub: { id: string; origin: string; internal: string; title?: string };
-  apps?: Record<string, { origin: string; accounts?: string[]; title?: string }>;
-  usage?: { db: string } | false;
-  cookies?: {
-    hub?: string;
-    /** Must contain `{app}`, which becomes each app's id. */
-    app?: string;
-    previous?: { hub?: PreviousCookie[]; app?: PreviousCookie[] };
-  };
+  hub: HubFile;
+  apps?: Record<string, AppFile>;
+  usage?: UsageFile | false;
+  cookies?: CookiesFile;
+}
+
+/** Fields laid over the file's, field by field: objects merge, a list or a value replaces. */
+export interface ConfigOverrides {
+  name?: string;
+  title?: string;
+  icon?: string;
+  accounts?: string[];
+  hub?: Partial<HubFile>;
+  apps?: Record<string, Partial<AppFile>>;
+  usage?: UsageFile | false;
+  cookies?: CookiesFile;
 }
 
 /** The configuration as it was checked, with every default filled in. */
@@ -86,7 +125,7 @@ export interface Config {
   accounts: string[];
   hub: { id: string; origin: string; internal: string; title: string | null };
   apps: Record<string, { origin: string; accounts: string[] | null; title: string | null }>;
-  usage: { db: string } | null;
+  usage: { db: string; query: boolean } | null;
   cookies: {
     hub: string;
     app: string;
@@ -97,8 +136,8 @@ export interface Config {
 interface CommonOptions {
   /** The installation's directory, where `tunnel-sso.json` lives. */
   dir: string;
-  /** Fields that replace the file's, merged one level deep. */
-  config?: Partial<ConfigFile>;
+  /** Fields laid over the file's, field by field. */
+  config?: ConfigOverrides;
   /** Allows http:// origins on loopback and *.localhost names (a demo, tests). */
   insecureOrigins?: boolean;
   strings?: Partial<Strings>;
@@ -118,7 +157,8 @@ export interface AppOptions extends CommonOptions {
   /** The app's id in `tunnel-sso.json`. */
   id: string;
   fetch?: typeof globalThis.fetch;
-  sleep?: (ms: number) => Promise<void>;
+  /** How the app waits between retries; `signal` aborts when the app closes. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>;
 }
 
 export interface HubSession {
@@ -162,6 +202,7 @@ export interface Hub {
     /** Ends the sessions of one account, or of every account: the number ended. */
     revoke(user?: string): number;
   };
+  /** Closes the hub's database and its handle on the access log, which writes what it kept in memory. */
   close(): void;
 }
 
@@ -178,6 +219,7 @@ export interface App {
   track(req: IncomingMessage, res: ServerResponse, user: string | null, url?: URL): void;
   /** The cookie this app's session lives in. */
   cookieName: string;
+  /** Ends the calls to the hub in progress, closes the app's database and its handle on the access log. */
   close(): void;
 }
 

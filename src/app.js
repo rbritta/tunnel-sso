@@ -2,16 +2,16 @@
 // An app of the installation: its own cookie, obtained from the hub by an authorization code with PKCE, and checked
 // with the hub over loopback at most once a minute. Section 5 of docs/spec.md.
 
-const fs = require('node:fs');
 const path = require('node:path');
+const timers = require('node:timers/promises');
 const { DatabaseSync } = require('node:sqlite');
 const { loadConfig, allowedAt, originsOf, appCookieName, ConfigError } = require('./config');
 const { STRINGS, SECURITY_HEADERS, fill, noticePage } = require('./pages');
 const { isPage, safeNext, readCookie, cookie } = require('./request');
 const { makeProtect, RESERVED } = require('./guard');
-const { readSecret } = require('./hub');
+const { readSecret, previousSince } = require('./hub');
 const { loggerFor } = require('./usage');
-const { isToken, newToken, sha256, challengeOf, sendJson, redirect, closest } = require('./util');
+const { isToken, newToken, sha256, challengeOf, sendJson, redirect, closest, privateFile } = require('./util');
 
 const PENDING_LIFETIME = 15 * 60000;
 const CHECK_CACHE_MS = 60000;
@@ -19,18 +19,22 @@ const GRACE_MS = 15 * 60000;
 const CACHE_MAX = 500;
 const RETRIES = [0, 700, 1500, 2500, 3500];
 const CALL_TIMEOUT_MS = 5000;
+const CALL_BUDGET_MS = 10000; // a call with retries gives up after this, however the attempts went
+const QUICK_TIMEOUT_MS = 1500; // a single attempt, when an earlier answer can stand in
+const HUB_DOWN_MS = 10000; // after the hub did not answer, checks with an earlier answer use it at once for this long
 
 const hubDown = () => Object.assign(new Error('the hub did not answer'), { code: 'TUNNEL_SSO_HUB_DOWN' });
+const pause = (ms, signal) => timers.setTimeout(ms, undefined, { signal });
 
 /**
  * One app of an installation. Options: `dir`, `id`, `config` (overrides), `insecureOrigins`, `strings`, `colors`,
  * `fetch` and `sleep` (tests), `now`, `log`.
  */
 function app({ dir, id, config: overrides, insecureOrigins, strings: words, colors = {}, fetch: fetchImpl = globalThis.fetch,
-  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now, log = (line) => console.error(line) } = {}) {
+  sleep = pause, now = Date.now, log = (line) => console.error(line) } = {}) {
   if (!dir) throw new TypeError('app({ dir, id }): dir is the installation directory');
   const config = loadConfig(dir, { config: overrides, insecureOrigins });
-  if (!Object.prototype.hasOwnProperty.call(config.apps, id)) {
+  if (!Object.hasOwn(config.apps, id)) {
     const near = closest(String(id), Object.keys(config.apps));
     throw new ConfigError(`app "${id}" is not in the installation "${config.name}"${near ? ` (did you mean "${near}"?)` : ''}; add it with "tunnel-sso app add"`);
   }
@@ -45,67 +49,98 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
     next: `__Host-${id}-next`,
     again: `__Host-${id}-again`,
   };
-  const candidates = [{ name: names.session, domain: null, current: true },
-    ...config.cookies.previous.app.map((p) => ({ name: appCookieName(p.name, id), domain: p.domain }))];
   const usage = config.usage ? loggerFor(config.usage.db, { now, log }) : null;
   const checked = new Map(); // token hash -> { session, at }
+  const inflight = new Map(); // token hash -> the check with the hub in progress
+  const stop = new AbortController(); // close() ends the calls in progress
+  let downUntil = 0;
 
   let db = null;
   function database() {
     if (db) return db;
-    const folder = path.join(dir, 'apps', id);
-    fs.mkdirSync(folder, { recursive: true });
-    db = new DatabaseSync(path.join(folder, 'client.db'));
+    const file = path.join(dir, 'apps', id, 'client.db');
+    privateFile(file);
+    db = new DatabaseSync(file);
     db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS pending (hash TEXT NOT NULL, state TEXT NOT NULL, verifier TEXT NOT NULL, next TEXT NOT NULL,
         expires INTEGER NOT NULL, PRIMARY KEY (hash, state));`);
     return db;
   }
 
-  /** A call to the hub over loopback. Network errors and 5xx are retried for about 8 s; a 4xx is final. */
-  async function call(route, body) {
+  /* As at the hub, a previous name reads only sessions created before this app first ran with it: a newer one there
+     was planted by a sibling subdomain. */
+  const candidates = [{ name: names.session, domain: null, current: true },
+    ...config.cookies.previous.app.map((p) => {
+      const name = appCookieName(p.name, id);
+      return { name, domain: p.domain, since: previousSince(database(), name, now()) };
+    })];
+
+  /**
+   * A call to the hub over loopback. Network errors and 5xx are retried for up to 10 s, or tried `once` (when an
+   * earlier answer can stand in); a 4xx is final and carries the hub's reason.
+   */
+  async function call(route, body, { once = false } = {}) {
     const secret = readSecret(dir, id);
     if (!secret) throw new ConfigError(`the secret of app "${id}" is missing: ${path.join(dir, 'apps', id, 'secret')}`);
-    for (const ms of RETRIES) {
-      if (ms) await sleep(ms);
+    const deadline = performance.now() + CALL_BUDGET_MS;
+    for (const ms of once ? [0] : RETRIES) {
+      if (ms) {
+        try { await sleep(ms, stop.signal); } catch { break; }
+      }
+      const left = deadline - performance.now();
+      if (stop.signal.aborted || left <= 0) break;
       let r;
       try {
         r = await fetchImpl(`${config.hub.internal}/sso/${route}`, {
           method: 'POST',
           headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
           body: JSON.stringify({ ...body, client_id: id }),
-          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+          signal: AbortSignal.any([stop.signal, AbortSignal.timeout(Math.min(once ? QUICK_TIMEOUT_MS : CALL_TIMEOUT_MS, left))]),
           redirect: 'error',
         });
       } catch {
         continue;
       }
-      if (r.ok) return r.json();
+      if (r.ok) { downUntil = 0; return r.json(); }
       if (r.status < 500) {
-        await r.body?.cancel();
-        throw Object.assign(new Error(`the hub refused /sso/${route} (${r.status})`), { status: r.status });
+        let why = '';
+        try { why = String((await r.json()).error || ''); } catch { /* not JSON */ }
+        throw Object.assign(new Error(`the hub refused /sso/${route} (${r.status})${why ? `: ${why}` : ''}`), { status: r.status });
       }
       await r.body?.cancel();
     }
+    downUntil = now() + HUB_DOWN_MS;
     throw hubDown();
   }
 
-  /** Checks a token with the hub: cached 60 s; with the hub down, a check from the last 15 minutes still counts. */
+  /**
+   * Checks a token with the hub, one check per token at a time; an answer counts for 60 s. With the hub down, an
+   * answer from the last 15 minutes still counts: the hub gets one quick try, and after a failure none for 10 s.
+   */
   async function check(token) {
     const key = sha256(token);
     const cached = checked.get(key);
     const t = now();
-    if (cached && t - cached.at < CHECK_CACHE_MS && cached.session.expires > t) return cached.session;
+    const alive = !!cached && cached.session.expires > t;
+    if (alive && t - cached.at < CHECK_CACHE_MS) return cached.session;
+    const graceful = alive && t - cached.at < GRACE_MS;
+    if (graceful && t < downUntil) return cached.session;
+    let pending = inflight.get(key);
+    if (!pending) {
+      pending = call('session', { token }, { once: graceful || t < downUntil }).finally(() => inflight.delete(key));
+      inflight.set(key, pending);
+    }
     let s;
     try {
-      s = (await call('session', { token })).session;
+      s = (await pending).session;
     } catch (err) {
-      if (err.code === 'TUNNEL_SSO_HUB_DOWN' && cached && t - cached.at < GRACE_MS && cached.session.expires > t) return cached.session;
+      if (err.code === 'TUNNEL_SSO_HUB_DOWN' && graceful) return cached.session;
       throw err;
     }
     checked.delete(key);
     if (!s || typeof s.user !== 'string') return null;
-    const session = { user: s.user, expires: Number(s.expires) };
+    const session = { user: s.user, expires: Number(s.expires), created: Number(s.created) || 0 };
     checked.set(key, { session, at: t });
     while (checked.size > CACHE_MAX) checked.delete(checked.keys().next().value);
     return session;
@@ -121,6 +156,10 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
       if (!isToken(token)) continue;
       const s = await check(token);
       if (!s) continue;
+      if (!c.current && !(s.created < c.since)) {
+        say(`a session under the previous cookie ${c.name} was created after the move to ${names.session}; it was ignored (planted?)`);
+        continue;
+      }
       const cookies = c.current ? [] : [cookie(names.session, token, (s.expires - now()) / 1000), cookie(c.name, '', 0, { domain: c.domain })];
       return { user: s.user, expires: s.expires, cookies };
     }
@@ -198,7 +237,7 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
       throw err;
     }
     if (!isToken(answer.token) || typeof answer.user !== 'string') return expired(res, row.next);
-    checked.set(sha256(answer.token), { session: { user: answer.user, expires: Number(answer.expires) }, at: now() });
+    checked.set(sha256(answer.token), { session: { user: answer.user, expires: Number(answer.expires), created: now() }, at: now() });
     // the login cookie stays: another tab may be signing in with it. The next cookie goes if it was this sign-in's.
     const cookies = [cookie(names.session, answer.token, (Number(answer.expires) - now()) / 1000), cookie(names.again, '', 0)];
     if (readCookie(req, names.next) === encodeURIComponent(row.next)) cookies.push(cookie(names.next, '', 0));
@@ -236,11 +275,11 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
   /** Logs a request with an account in the access log, as `protect` does. */
   function track(req, res, user, url = new URL(req.url, 'http://host.invalid')) {
     if (!usage || !user) return;
-    usage.track({ installation: config.name, app: id, user, req, res, page: isPage(req), path: url.pathname + url.search });
+    usage.track({ installation: config.name, app: id, user, req, res, page: isPage(req), path: url.pathname + (config.usage.query ? url.search : '') });
   }
 
   const side = {
-    routes, session, track, log: say,
+    routes, session, track, strings, log: say,
     origins: originsOf(config),
     allowed: (user) => allowedAt(config, id, user),
     notAllowed: (req, res, user) => { req.resume(); return page(res, 403, noticePage({ title, text: fill(strings.notAllowed, { user, app: title }), strings, colors })); },
@@ -258,7 +297,13 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
     track,
     /** The cookie this app's session lives in. */
     cookieName: names.session,
-    close() { if (db) { db.close(); db = null; } checked.clear(); },
+    /** Ends the calls to the hub in progress, closes the app's database and its handle on the access log. */
+    close() {
+      stop.abort();
+      if (usage) usage.close();
+      if (db) { db.close(); db = null; }
+      checked.clear();
+    },
   };
 }
 

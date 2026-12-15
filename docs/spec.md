@@ -9,14 +9,17 @@ Runtime: Node 22.13 or later (`node:sqlite` without a flag), CommonJS, no depend
 An installation is one directory:
 
 ```
-<dir>/
+<dir>/                     mode 0700 when tunnel-sso creates it
   tunnel-sso.json          configuration (below), written by the CLI, read by the hub and every app
   accounts.json            users (scrypt hashes) and root sessions (hashes), atomic writes, mode 0600
-  accounts.locks.json      brute-force counters, survive restarts
-  hub.db                   authorization codes and app sessions (SQLite, WAL)
+  accounts.locks.json      brute-force counters, survive restarts, mode 0600
+  device.key               the key that signs device cookies (3.1), made by the hub, mode 0600
+  hub.db                   authorization codes and app sessions (SQLite, WAL), mode 0600
   apps/<id>/secret         the app's bearer secret: 43 characters of base64url (32 random bytes), mode 0600
-  apps/<id>/client.db      that app's pending logins (SQLite, WAL)
+  apps/<id>/client.db      that app's pending logins (SQLite, WAL), mode 0600
 ```
+
+Who writes what: the CLI writes `tunnel-sso.json`, `accounts.json` (passwords, revocations) and the secrets; the hub writes `accounts.json` (sessions), `accounts.locks.json`, `device.key` and `hub.db`; each app writes its `client.db`; every process that logs writes `usage.db`. SQLite gives a database's `-wal` and `-shm` files the database's mode. On Windows the modes do nothing and the folder's permissions decide.
 
 The access log is one more SQLite file, `usage.db`, by default in `<dir>`; several installations **may** point at the same file (section 7), and that is the recommended setup.
 
@@ -33,7 +36,7 @@ The access log is one more SQLite file, `usage.db`, by default in `<dir>`; sever
     "recipes": { "origin": "https://recipes.example.com", "title": "Recipes" },
     "budget":  { "origin": "https://budget.example.com", "accounts": ["ana"], "title": "Budget" }
   },
-  "usage": { "db": "/srv/tunnel-sso/usage.db" },
+  "usage": { "db": "/srv/tunnel-sso/usage.db", "query": false },
   "cookies": {
     "hub": "__Host-family-hub",
     "app": "__Host-{app}-family",
@@ -47,13 +50,13 @@ The access log is one more SQLite file, `usage.db`, by default in `<dir>`; sever
 - `hub.id`: the app that hosts the hub is also an app of the installation (it has pages of its own); it needs no secret.
 - `hub.internal`: where apps reach the hub over loopback. It **must** be `http://` on `127.0.0.1`, `localhost` or `[::1]`; anything else is a configuration error at start.
 - `apps.<id>.accounts`: optional allow list for that app, a subset of `accounts`.
-- `usage`: `{ "db": <file> }`, relative to `<dir>`; `false` turns the access log off.
-- `cookies.hub` defaults to `__Host-<name>-hub` and `cookies.app` to `__Host-{app}-<name>`; both **must** start with `__Host-`, and `cookies.app` **must** contain `{app}`, which becomes each app's id.
+- `usage`: `{ "db": <file>, "query": <boolean> }`, the file relative to `<dir>` (default `usage.db`); `false` turns the access log off. `query` (default `false`) also logs what follows `?` in each address; off, the log keeps the path only, since a query string can carry a search or a token.
+- `cookies.hub` defaults to `__Host-<name>-hub` and `cookies.app` to `__Host-{app}-<name>`; both **must** start with `__Host-`, and `cookies.app` **must** contain `{app}`, which becomes each app's id. No current or previous name **may** be one the sign-in uses itself (`__Host-<app>-login`, `-next`, `-again`, the hub's device cookie `__Host-<name>-device`) or another current name: the sign-in would overwrite it and loop.
 - `cookies.previous`: names read as well as the current ones, for renaming without signing anyone out (section 5.4). An entry is a name, or `{ name, domain }` for a cookie that was set with a `Domain`.
-- Every origin **must** be `https://` with no path. With `insecureOrigins: true` in code, or `NODE_ENV=test`, `http://` is also allowed on a loopback address or a `*.localhost` name (tests and the demo).
-- Code may override any field: `sso.hub({ dir, config: { hub: { origin } } })`. Tests use this for ephemeral ports.
+- Every origin **must** be `https://` with no path, written as the browser writes it (lower case, no default port). With `insecureOrigins: true` in code (or `--insecure` in the CLI), `http://` is also allowed on a loopback address or a `*.localhost` name, for tests and the demo; nothing else turns it on.
+- Code may override fields: `sso.hub({ dir, config: { hub: { origin } } })`, laid over the file field by field (objects merge; a list, a value or `false` replaces). Tests use this for ephemeral ports.
 
-A configuration error (unknown field, bad name, an app id repeated, an allow list naming an account not in `accounts`) **must** throw at start with the field and the closest valid name. A typo must not switch a rule off.
+A configuration error (unknown field, bad name, a field that appears twice in the file, an allow list naming an account not in `accounts`, a cookie name that clashes) **must** throw at start with the field and the closest valid name. A typo must not switch a rule off.
 
 ## 2. Requests
 
@@ -65,7 +68,9 @@ A configuration error (unknown field, bad name, an app id repeated, an allow lis
 2. `Host`, without the port, is `127.0.0.1`, `localhost` or `[::1]` (case-insensitive), or absent;
 3. `req.socket.remoteAddress` is `127.0.0.1`, `::1` or `::ffff:127.0.0.1`.
 
-A local request that a browser marks as coming from elsewhere **must** be refused with 403 before the handler: `Sec-Fetch-Site: cross-site`, or an `Origin` that is not `http://` plus a loopback name and optional port. `localhost:3100` to `localhost:3101` is same-site and passes.
+A local request that a browser marks as coming from elsewhere **must** be refused with 403 before the handler: `Sec-Fetch-Site: cross-site`, or an `Origin` that is not `http://` plus a loopback name and optional port. A local request that is a read from another origin (2.4) **must** be refused too: a page on `localhost:3100` is same-site with `localhost:3101`, but it is another origin, and it must not read the other app's content. A program on the machine (no `Sec-Fetch-*` headers) passes.
+
+`protect(handler, { local: false })` closes this door for that handler: the machine's requests are judged like any other.
 
 ### 2.2 Client IP and device
 
@@ -85,27 +90,38 @@ For methods other than GET, HEAD and OPTIONS: refused (403) when `Sec-Fetch-Site
 
 ### 2.6 Safe return path
 
-`next` is accepted only if it matches `^/(?![/\\])[^\s\\]*$`, is at most 512 characters and is not one of the login routes: at an app `/signin`, `/signout` or anything under `/sso/`; at the hub `/signin` and `/signout` only, because the hub's sign-in returns to `/sso/authorize`. A route matches exactly or followed by `/` or `?` (`/signinfo` is a page). Anything else becomes `/`.
+`next` is accepted only if it matches `^/(?![/\\])[\x21-\x5b\x5d-\x7e]*$` (printable ASCII without the backslash: a `Location` header takes nothing else, and a browser percent-encodes the rest), has no dot segment (2.8), is at most 512 characters and is not one of the login routes: at an app `/signin`, `/signout` or anything under `/sso/`; at the hub `/signin` and `/signout` only, because the hub's sign-in returns to `/sso/authorize`. A route matches exactly or followed by `/` or `?` (`/signinfo` is a page). Anything else becomes `/`.
 
 ### 2.7 Cookies
 
-All cookies: `Path=/; Secure; HttpOnly; SameSite=Lax`, a `__Host-` name, never `Domain`. A cookie name that appears twice in the `Cookie` header reads as absent. Every response to a request that is not local carries `Strict-Transport-Security: max-age=31536000`.
+All cookies: `Path=/; Secure; HttpOnly; SameSite=Lax`, a `__Host-` name, never `Domain`. A cookie name that appears twice in the `Cookie` header reads as absent. Every response to a request that is not local carries `Strict-Transport-Security: max-age=31536000`, public paths included; only a request that `onlyHost` passes through is left alone.
+
+### 2.8 Path
+
+`protect` decides on the parsed URL and the handler routes on the raw `req.url`, so the two must name the same path. A request target **must** be answered 400 (`strings.badPath`), before anything else and on public paths too, when it does not parse, does not start with exactly one `/`, holds a backslash (or `%5c`), or has a `.` or `..` segment, written or percent-encoded (`%2e`). A browser never sends these.
+
+### 2.9 Caches
+
+A response to a signed-in request that is not local gets `Cache-Control: private, no-store` before the handler runs, so a shared cache (the edge's) never keeps someone's data; the handler may set its own. Public paths are the handler's business.
 
 ## 3. Accounts and passwords
 
 - User names: `^[a-z0-9._-]{1,64}$`. Passwords: 8 to 256 characters.
-- Hash: scrypt N=65536, r=8, p=1, 64-byte key, 16-byte random salt, the password in Unicode NFC; stored as the string `scrypt$N$r$p$<salt>$<key>` (base64url), so the cost can grow. Comparison with `crypto.timingSafeEqual`.
-- An unknown user **must** cost one scrypt with the same parameters before the answer.
-- At most 2 scrypt computations at once; up to 20 wait in line; beyond that the sign-in answers 503 at once.
+- Hash: scrypt N=131072, r=8, p=1, 64-byte key, 16-byte random salt, the password in Unicode NFC; stored as the string `scrypt$N$r$p$<salt>$<key>` (base64url), so the cost can grow. Comparison with `crypto.timingSafeEqual`. A stored hash with weaker parameters **must** be replaced at the next right sign-in, keeping the sessions.
+- An unknown user **must** cost one scrypt with the same parameters before the answer. The hub prepares the decoy hash it is checked against when it starts, so the first unknown user does not pay for making it.
+- At most 2 scrypt computations at once (128 MB each); up to 20 wait in line; beyond that the sign-in answers 503 at once. A device signed in before (3.1) goes to the front of the line and is never refused.
 - Setting a password (CLI) creates the user if needed and **must** end every root session of that user, and with them their app sessions.
 
 ### 3.1 Brute force
 
-- Per IP: 5 wrong answers within 15 minutes lock that IP for 15 minutes (sign-in answers 429 with the minutes left, without computing scrypt).
+- The address of an attempt is the client IP (2.2) as a key: an IPv4 address as it is, `::ffff:a.b.c.d` as the IPv4 address, an IPv6 address as its /64 (one home or one server holds a whole /64).
+- One attempt at a time per address and per user name: a second one while the first is in progress answers 429 (`strings.busy`, `Retry-After: 3`). The turn is taken before any `await`, so attempts sent at once cannot all pass the checks before one is counted. A wrong answer holds its turn through its delay, even if the client hangs up.
+- Per address: 5 wrong answers within 15 minutes lock that address for 15 minutes (sign-in answers 429 with the minutes left, without computing scrypt).
 - Per user: never locked.
-- Delay on a wrong answer: 400 ms per recent error of that IP or of that user (the larger), capped at 2000 ms; with 30 or more wrong answers from anywhere in the last hour, every wrong answer waits 2000 ms.
-- A right answer never waits.
-- Counters are saved to `accounts.locks.json` (atomic, mode 0600) on every change and loaded at start.
+- Delay on a wrong answer: 400 ms per recent error of that address or of that user (the larger), capped at 2000 ms; with 30 or more wrong answers in the last hour from attempts without a trusted device, every such wrong answer waits 2000 ms.
+- A right answer never waits. It clears the user's counter (and the device's), not the address's: an account holder cannot reset the count of guesses made from the same address.
+- The device cookie: after a right password the hub sets `__Host-<name>-device` = `<user>.<nonce>.<mac>` for a year, the nonce 22 random base64url characters and the mac an HMAC-SHA256 of `<user>.<nonce>` under `<dir>/device.key`. It opens nothing. At a later sign-in of that user with a valid device cookie, the attempt is trusted: its turn and its counter are the device's, it skips the address lock and the line, and its scrypt goes first. 10 wrong answers within 15 minutes make that device untrusted for 15 minutes. A household behind one address locked by an attack still gets in from the browsers it used before.
+- Counters are saved to `accounts.locks.json` (atomic, mode 0600) on every change, loaded at start, and read again when the file changes, so `tunnel-sso unlock` takes effect at once.
 
 ### 3.2 Sign-in page
 
@@ -115,7 +131,7 @@ Served by the hub at `GET /signin`. Headers: `Content-Security-Policy: default-s
 
 - A token is 32 random bytes in base64url (43 characters, `^[A-Za-z0-9_-]{43}$`); the server stores only its SHA-256 (hex).
 - Root session (hub cookie): user, device, IP, created, expires = created + 365 days. Kept in `accounts.json`.
-- App session (app cookie): user, app, the hash of the root it came from, expires = the root's expiry. Kept in `hub.db`.
+- App session (app cookie): user, app, the hash of the root it came from, created, expires = the root's expiry. Kept in `hub.db`.
 - A root session whose user is gone, or is no longer in `accounts`, is invalid.
 - Expired rows are deleted on write paths, never on the request path of a page.
 
@@ -135,11 +151,15 @@ At `/sso/back` with no pending row (F5, back button, expired): if the request al
 
 ### 5.3 Checking an app session
 
-`POST <hub internal>/sso/session { client_id, token }` (loopback, bearer) answers `{ session: { user, expires } }` or `{ session: null }`. The app caches a positive answer for 60 s per token hash (at most 500 entries, oldest dropped). If the hub does not answer, the app retries after 0, 0.7, 1.5, 2.5 and 3.5 s; a session confirmed in the last 15 minutes still counts while the hub is down; a 4xx answer is final and is not retried. With the hub down and nothing to fall back on, `session()` rejects with code `TUNNEL_SSO_HUB_DOWN` and `protect` answers 503: a page saying the sign-in service did not answer, with a link that tries again, or JSON for a call.
+`POST <hub internal>/sso/session { client_id, token }` (loopback, bearer) answers `{ session: { user, expires, created } }` or `{ session: null }`. The app caches a positive answer for 60 s per token hash (at most 500 entries, oldest dropped), and runs one check per token at a time: requests that arrive during a check wait for its answer.
+
+If the hub does not answer (a network error, a 5xx, 5 s without an answer), the app retries after 0, 0.7, 1.5, 2.5 and 3.5 s, for at most 10 s in all. A 4xx answer is final, is not retried, and carries the hub's reason into the error. With an answer from the last 15 minutes, the hub gets one try of at most 1.5 s, and if that fails the earlier answer stands. After a failure, for 10 s, an earlier answer stands with no call at all, and a token with none gets one try. `close()` aborts the calls in progress. With the hub down and nothing to fall back on, `session()` rejects with code `TUNNEL_SSO_HUB_DOWN` and `protect` answers 503: a page saying the sign-in service did not answer, with a link that tries again, or JSON for a call.
 
 ### 5.4 Renamed cookies
 
-A request carrying only a cookie named in `cookies.previous` is read as if it had the current name. The response sets the current cookie with the same token and remaining lifetime and deletes the previous one (with the same attributes it was set with). Nobody types a password because a cookie was renamed.
+A request carrying only a cookie named in `cookies.previous` is read as if it had the current name, but only for a session created before the installation first ran with that previous name (the hub keeps that moment in `hub.db`, each app in its `client.db`). Nothing issues a session under a previous name, so a newer one there was planted: a sibling subdomain can set a cookie for the parent domain, and would sign the victim into its own account. Such a cookie is ignored and logged.
+
+At the hub, a root session found under a previous name gets a new token under the current name, with the same creation and expiry: the old token was readable by every subdomain. The app sessions that came from it follow the new root, the old token lasts two more minutes for the requests already on their way, and those requests get the same new token. At an app, the response sets the current cookie with the same token and remaining lifetime. Both delete the previous cookie (with the `Domain` it was set with). Nobody types a password because a cookie was renamed.
 
 ### 5.5 Signing out
 
@@ -149,19 +169,23 @@ A request carrying only a cookie named in `cookies.previous` is read as if it ha
 
 ## 6. `protect(handler, options)`
 
-`hub.protect` and `app.protect` return a `(req, res)` function. Options: `public` (array of `RegExp` on the path: icons, manifest, service worker), `onlyHost` (`(req) => boolean`: the wrapper applies only where it returns true, for a process that also serves a public site).
+`hub.protect` and `app.protect` return a `(req, res)` function. Options: `public` (array of `RegExp` on the path: icons, manifest, service worker), `onlyHost` (`(req) => boolean`: the wrapper applies only where it returns true, for a process that also serves a public site), `local` (default `true`; `false` closes the machine's door, 2.1).
 
 Order, which **must** hold:
 
-1. Unparseable URL, a `public` path, or `onlyHost` false: the handler, untouched.
+1. `onlyHost` false: the handler, untouched.
 2. Not local: set HSTS.
-3. The login routes of section 5.
-4. Read the session (hub: root cookie; app: section 5.3). The hub down with nothing to fall back on: 503 (5.3).
-5. Local request: refuse a browser from elsewhere (2.1); `req.account = { user: <session user or null>, local: true }`; with a session, log (section 7) and run in the account context; the handler.
-6. Not local, no session: section 5.1, step 1.
-7. Not local, with a session: refuse a read from another origin (2.4), refuse a write from outside (2.5), refuse an account not allowed for this app (403 page); `req.account = { user }`; log and run the handler in the account context.
+3. A target that does not parse or that could name another path (2.8): 400.
+4. A `public` path: `req.account = { user: null }` (with `local: true` on the machine), the handler.
+5. The login routes of section 5.
+6. Read the session (hub: root cookie; app: section 5.3). The hub down with nothing to fall back on: 503 (5.3).
+7. Local request (unless `local: false`): refuse a browser from elsewhere and a read from another origin (2.1); `req.account = { user: <session user or null>, local: true }`; with a session, log (section 7) and run in the account context; the handler.
+8. Not local, no session: section 5.1, step 1.
+9. Not local, with a session: refuse a read from another origin (2.4), refuse a write from outside (2.5), refuse an account not allowed for this app (403 page); `Cache-Control: private, no-store` (2.9); `req.account = { user }`; log and run the handler in the account context.
 
-An error thrown by the session check or by a synchronous handler answers 500 and prints one line; it never crashes the process.
+An error in the session check answers 500 with `strings.signinFailed`; an error the handler throws or rejects with, on any path, answers 500 with `strings.failed`. Each prints one line, and neither crashes the process; when the answer had already started, the connection is closed instead.
+
+WebSocket upgrades (the server's `upgrade` event) do not pass through a request handler, so `protect` does not cover them: a server that accepts them must check the session itself (`session(req)`) and the `Origin`.
 
 For a server that cannot be wrapped (a framework with its own router), the pieces are public: `routes(req, res)` answers the login routes and resolves true when it did; `session(req)` resolves the session (`{ user, expires, cookies }`, where `cookies` are `Set-Cookie` lines for a renamed cookie, or null); `track(req, res, user)` logs the request. A server that uses them takes on the order above itself.
 
@@ -171,7 +195,7 @@ The account context is an `AsyncLocalStorage` store that also covers the request
 
 ## 7. Access log
 
-One SQLite file (WAL, `busy_timeout` 3000 ms), shared by every process that logs:
+One SQLite file (WAL, mode 0600), shared by every process that logs:
 
 ```sql
 CREATE TABLE visit (
@@ -183,7 +207,7 @@ CREATE TABLE visit (
 );
 CREATE TABLE page (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  visit INTEGER NOT NULL, at TEXT NOT NULL, path TEXT NOT NULL      -- path and query, at most 300 characters
+  visit INTEGER NOT NULL, at TEXT NOT NULL, path TEXT NOT NULL      -- the path (and query, with usage.query), at most 300 characters
 );
 CREATE TABLE write (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,29 +223,37 @@ with indexes on `visit (app, user, last)`, `visit (user, last)`, `page (visit)`,
 - A visit is keyed by installation, app, user and device. The first request, or the first after 30 minutes without one, opens a new visit; others extend the open one.
 - The open visit's row is rewritten at most once every 60 s (counts kept in memory meanwhile); a page request writes at once, and adds a `page` row.
 - After a restart, the process looks up the last visit for the key and continues it if it ended less than 30 minutes ago.
-- A write (any method but GET and HEAD) adds a `write` row when the response finishes, with the status and the duration.
+- A write (any method but GET and HEAD) adds a `write` row when the response ends, with the status and the duration; when the client left before the answer was sent, the row is still written, with no status.
 - No local request without a session is logged.
-- Logging **must** never throw into the request or delay its answer on error; an error prints at most one line a minute.
+- Logging **must** never throw into the request, nor make it wait for another process's lock: the file is written with a `busy_timeout` of 50 ms, and while it stays locked the rows wait in memory, in order (at most 10 000), and are tried again every second. An error prints at most one line a minute per file.
+- `close()` on the hub or an app writes what it kept in memory, and the last one to close a file closes it. At process exit, and on `SIGTERM` and `SIGINT` (with which pm2 and Ctrl+C stop a process), every logger writes what it kept; with no other listener for the signal, the signal is then sent again so the process ends as it would have.
 
-`usage` in code: `usage.last({ db, installation })` (the last visit per installation, app and user), `usage.visits({ db, user, app, installation, days, limit, pages })` (visits, newest first, each with its first `pages` pages in `pageList`), `usage.writes({ db, user, app, installation, days, limit })` (with `detail` parsed). A file that does not exist reads as an empty list. A log written by a newer version is refused, never altered.
+`usage` in code: `usage.last({ db, installation })` (per installation, app and user, the visit with the latest request, whatever the device), `usage.visits({ db, user, app, installation, days, limit, pages })` (visits, newest first, each with its first `pages` pages in `pageList`), `usage.writes({ db, user, app, installation, days, limit })` (with `detail` parsed). A file that does not exist reads as an empty list. A log written by a newer version is refused before anything changes it, by the loggers and by the readers.
 
 ## 8. CLI
 
 ```
-tunnel-sso init <dir> --name <name> --hub <id>=<origin> --internal <url> [--title <text>]
-tunnel-sso app add <dir> <id> <origin> [--accounts a,b] [--title <text>]   config entry + secret
-tunnel-sso app remove <dir> <id>                             entry, secret and its app sessions
+tunnel-sso init <dir> --name <name> --hub <id>=<origin> --internal <url> [--title <text>] [--insecure]
+tunnel-sso app add <dir> <id> <origin> [--accounts a,b] [--title <text>] [--insecure]   config entry + secret
+tunnel-sso app remove <dir> <id>                             its app sessions, its folder, then its entry
 tunnel-sso password <dir> <user>                             reads the password from stdin (asked twice on a terminal)
 tunnel-sso accounts <dir> [--add <user>] [--remove <user>]
 tunnel-sso sessions <dir>                                    who is signed in: user, device, IP, since
 tunnel-sso revoke <dir> [<user>]                             ends root sessions (all, or one user's)
-tunnel-sso usage (--dir <dir> | --db <file>) [--user <u>] [--app <id>] [--days 30] [--writes] [--json]
+tunnel-sso unlock <dir> [<ip>]                               lifts the brute-force lock of an address, or every lock
+tunnel-sso usage [<dir> | --db <file>] [--user <u>] [--app <id>] [--days 30] [--writes] [--json]
 tunnel-sso cloudflared <dir> [--tunnel <name>]               prints the ingress lines and the DNS commands, runs nothing
-tunnel-sso doctor <dir> [--cloudflared <config.yml>]
+tunnel-sso doctor <dir> [--cloudflared <config.yml>] [--insecure]
 ```
 
+- `--insecure` lets `init` and `app add` write an `http://` origin on a loopback or `*.localhost` name, and lets `doctor` check such a configuration; the hub and the apps then need `insecureOrigins: true`. Without it the CLI never writes a configuration the hub would refuse.
+- `password` reads one line from stdin, or the same line twice (as typed at the two questions); two different lines, more than two, or a line break inside the password are refused.
+- `accounts --remove` of a name that is neither in `accounts` nor in `accounts.json` is refused, with the closest name.
+- `app remove` deletes the app's sessions and codes from `hub.db`, then its folder, then its entry: when the folder cannot be deleted (Windows, the app running), it says so, and running the command again finishes.
+- `unlock <dir> <ip>` lifts the lock of that address's key (an IPv6 address unlocks its /64); `unlock <dir>` lifts every lock and clears every counter.
 - `usage` with no filter prints a table: one row per app id, one column per user, each cell the last visit in local time (`today 08:12 · iPhone`, `yesterday 21:40`, `Mar 3 07:00`, and `Dec 31 2025` when not this year). With `--user` or `--app` it lists visits, newest first, each with its first six pages; `--writes` lists the writes instead; `--json` prints the rows.
-- `doctor` checks, and prints each check with ok or what to fix: the configuration parses; every secret exists with mode 0600 (where the platform has modes); `hub.internal` answers `GET /signin` with the sign-in page; each app origin has an ingress in the given cloudflared file pointing at a loopback service; no protected port answers on a non-loopback interface.
+- `usage` with `--user` or `--app` and no visit suggests the closest name the log knows.
+- `doctor` checks, and prints each check with ok or what to fix: the configuration parses; every secret exists with mode 0600 (where the platform has modes); `hub.internal` answers `GET /signin` with the sign-in form, and a request for an unknown path, sent as the tunnel would send it, with a redirect to `/signin`; each app origin has an ingress in the given cloudflared file pointing at a loopback service, and the app there, asked the same way, redirects to `/signin`, whose redirect goes to this hub's `/sso/authorize` for that app id (an app without `protect` fails here); no protected port answers on a non-loopback interface. Without `--cloudflared` it says the apps were not checked.
 - Exit codes: 0 ok, 1 a check failed or a command was refused, 2 a usage error (with the closest valid option).
 
 ## 9. Tests the implementation must have
@@ -232,10 +264,12 @@ Unit:
 - The cross-site refusal of a local request; `localhost` port to port passes.
 - 2.4 over every `Sec-Fetch-Dest` value, with and without navigation.
 - 2.5 over methods, `Origin` values and `Sec-Fetch-Site`.
-- Safe return path: `//evil`, `/\evil`, `/signin`, a 513-character path, spaces.
+- Safe return path: `//evil`, `/\evil`, `/signin`, a 513-character path, spaces, characters outside printable ASCII, dot segments.
+- Paths: `..` and `.` segments written and encoded, a backslash, `//`, an unparseable target: 400 on a public path too.
 - A duplicated cookie name reads as absent.
 - scrypt: a right password, a wrong one, an unknown user taking the same work; the concurrency cap and the full queue.
-- Brute force: the IP lock at the fifth error, the delay growth and cap, the global rule, the right password not waiting, counters surviving a reload.
+- Brute force: the address lock at the fifth error, one attempt at a time per address and per user, the delay growth and cap, the global rule (not for a trusted device), the right password not waiting and not clearing the address, an IPv6 /64 as one address, the device cookie (its own turn, no address lock, untrusted after 10 errors), `unlock` seen by a running hub, counters surviving a reload.
+- Configuration: a field twice in the file, cookie names that clash, overrides merged field by field.
 
 Integration, on loopback with ephemeral ports and temporary directories, with the tunnel simulated by `cf-ray` and `cf-connecting-ip` headers:
 
@@ -247,7 +281,11 @@ Integration, on loopback with ephemeral ports and temporary directories, with th
 - The hub down: a session checked in the last 15 minutes passes, an older one does not.
 - An account not allowed for an app.
 - Two installations: a cookie or a secret of one is useless at the other; their apps cannot post to each other.
-- Renamed cookie: a request with only the previous name gets in and receives the new one.
-- The access log: a visit opened, extended, closed by 30 minutes of silence; pages; one count per request; a write row with `detail`; the log file unwritable and the request still answered.
+- Renamed cookie: a session from before the move gets in under the previous name and moves to a new token (requests in flight get the same one); a session from after the move under a previous name is ignored.
+- Brute force at the hub: attempts sent at once from one address, one evaluated; a household address locked by an attack, and a browser signed in before still getting in; a forged device cookie.
+- The hub down: an earlier answer at once, one quick try, no call for 10 s after a failure, one check per token; `close()` ending a call in progress.
+- `protect`: HSTS, the 400 paths, `Cache-Control` on signed-in answers, `local: false`, a handler that throws or rejects (public paths included).
+- The access log: a visit opened, extended, closed by 30 minutes of silence; pages; one count per request; a write row with `detail`, and one with no status when the client left; the last visit across two devices; the query string only with `usage.query`; a file locked by another process (no request waits, the rows arrive in order); `close()`; a file of a newer version left untouched; the log file unwritable and the request still answered.
+- The CLI: the password on two lines, removing an unknown account, `app remove` with its folder held open, `unlock`, `--insecure`, `doctor` with and without `protect` in an app.
 
 No test reaches anything but loopback, and none writes outside its temporary directory.

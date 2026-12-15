@@ -24,7 +24,8 @@ tunnel-sso decides who gets into the apps behind a tunnel, so every request that
 - a code used twice, a code exchanged without its verifier, or a sign-in that returns to another origin;
 - a page on another origin, a sibling subdomain included, that reads a protected response or makes a write the origin rule should refuse;
 - a session token, a password or a secret written to a log, the access log or a page;
-- a way to lock an account, to make every sign-in wait or to make the hub fail for everyone with less than a flood of requests;
+- a way to lock an account, to lock out a browser that signed in before, to make every sign-in wait or to make the hub fail for everyone with less than a flood of requests;
+- a cookie planted under a previous cookie name (`cookies.previous`) that is accepted;
 - a crafted cookie, header or form that crashes the hub or an app.
 
 Out of scope: anything that needs a process already running on the machine (it is trusted by design), or a Cloudflare edge that lies about `cf-connecting-ip`. tunnel-sso trusts the edge's headers, the files of the installation and whoever can write them.

@@ -14,20 +14,19 @@
 const emitWarning = process.emitWarning;
 process.emitWarning = (warning, ...rest) => (/SQLite is an experimental/.test(String(warning && warning.message ? warning.message : warning)) ? undefined : emitWarning.call(process, warning, ...rest));
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const sso = require('..');
-const { accountStore } = require('../src/accounts');
-const { newToken } = require('../src/util');
-const { main: cli } = require('../src/cli');
 
 const PASSWORDS = { ana: 'ana-demo-passphrase', bob: 'bob-demo-passphrase' };
 const walk = process.argv.includes('--walk');
 
-/** The installation, written as `tunnel-sso init` and `app add` would. */
-function install(dir, origins, internal, now) {
+/** The installation, written as `tunnel-sso init` and `app add` would: the configuration and a secret per app. */
+function install(dir, origins, internal) {
   fs.writeFileSync(path.join(dir, 'tunnel-sso.json'), JSON.stringify({
     name: 'family',
     title: 'Family',
@@ -37,10 +36,8 @@ function install(dir, origins, internal, now) {
   }, null, 2));
   for (const id of ['recipes', 'budget']) {
     fs.mkdirSync(path.join(dir, 'apps', id), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'apps', id, 'secret'), `${newToken()}\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, 'apps', id, 'secret'), `${crypto.randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
   }
-  const accounts = accountStore(dir, { now });
-  return Promise.all(Object.entries(PASSWORDS).map(([user, pw]) => accounts.setPassword(user, pw)));
 }
 
 /** A tiny app: who is signed in, links to the others, a sign-out button. */
@@ -137,29 +134,39 @@ async function runWalk(origins, dir, now) {
   say(`   and budget, at its next check a minute later: budget/ ${budgetAfter.status} -> ${budgetAfter.location}`);
   say('');
   say('$ tunnel-sso usage');
-  await cli(['usage', '--dir', dir], { now: now(), out: say, err: say });
+  const usage = spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', 'tunnel-sso.js'), 'usage', dir], { encoding: 'utf8' });
+  say((usage.stdout + usage.stderr).trimEnd());
 }
 
 async function mainDemo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunnel-sso-demo-'));
-  const cleanup = () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } };
-  process.on('exit', cleanup);
   const servers = [];
+  const parts = []; // the hub and the apps: closed before the folder goes, or Windows keeps their files
+  const cleanup = () => {
+    for (const part of parts.splice(0)) part.close();
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  };
+  process.on('exit', cleanup);
   try {
-    let t = new Date(2026, 11, 14, 9, 0, 0).getTime();
+    const today = new Date();
+    let t = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 9, 0, 0).getTime(); // the walk happens today at 9
     const now = walk ? Object.assign(() => t, { advance: (ms) => { t += ms; } }) : Date.now;
     const ports = walk ? [0, 0, 0] : [4100, 4101, 4102];
     const names = ['diet', 'recipes', 'budget'];
     for (const port of ports) servers.push(await serve(() => {}, port));
     const port = (i) => servers[i].address().port;
     const origins = Object.fromEntries(names.map((n, i) => [n, walk ? `http://127.0.0.1:${port(i)}` : `http://${n}.localhost:${port(i)}`]));
-    await install(dir, origins, `http://127.0.0.1:${port(0)}`, now);
+    install(dir, origins, `http://127.0.0.1:${port(0)}`);
+    // insecureOrigins: the demo's origins are http:// on *.localhost and 127.0.0.1; a real installation is https://
     const options = { dir, insecureOrigins: true, now, log: walk ? () => {} : undefined };
     const hub = sso.hub(options);
+    parts.push(hub);
+    for (const [user, password] of Object.entries(PASSWORDS)) await hub.accounts.setPassword(user, password);
     servers[0].removeAllListeners('request');
     servers[0].on('request', hub.protect(page('diet', origins)));
     for (const [i, id] of [[1, 'recipes'], [2, 'budget']]) {
       const app = sso.app({ ...options, id });
+      parts.push(app);
       servers[i].removeAllListeners('request');
       servers[i].on('request', app.protect(page(id, origins)));
     }
@@ -169,12 +176,15 @@ async function mainDemo() {
     }
     console.log(`Open ${origins.recipes}/ in Chrome or Edge.`);
     console.log(`Users: ana / ${PASSWORDS.ana} (all apps), bob / ${PASSWORDS.bob} (not budget).`);
-    console.log(`Then: npx tunnel-sso usage --dir ${dir}`);
+    console.log(`Then: npx tunnel-sso usage ${dir}`);
     console.log('Ctrl+C to stop; the installation is deleted on exit.');
     process.on('SIGINT', () => process.exit(0));
     await new Promise(() => {});
   } finally {
-    if (walk) for (const s of servers) { s.closeAllConnections(); s.close(); }
+    if (walk) {
+      for (const s of servers) { s.closeAllConnections(); s.close(); }
+      cleanup();
+    }
   }
 }
 
