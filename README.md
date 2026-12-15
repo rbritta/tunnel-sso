@@ -4,6 +4,10 @@
 
 One login for the small web apps you run at home behind a Cloudflare Tunnel, and a record of who opened which app and when. A Node library with no dependencies: an app wraps its request handler once and its pages are behind the login.
 
+![ana opens the recipes app, is sent to the hub inside the diet app, types her password once, and then opens the budget app with no form](docs/demo.gif)
+
+In use since December 2026 by its author: two installations on one home machine, 24 apps behind them.
+
 [Why](#why) · [What it does](#what-it-does) · [Try it](#try-it) · [Install](#install) · [Set up an installation](#set-up-an-installation) · [Protect an app](#protect-an-app) · [Who opened what](#who-opened-what) · [The rules](#the-rules) · [API](#api) · [CLI](#cli) · [Limits](#limits) · [Design](DESIGN.md) · [Specification](docs/spec.md) · [For AI agents](AGENTS.md) · [Roadmap](TODO.md)
 
 ## Why
@@ -13,7 +17,7 @@ Self-hosting a dozen small apps is easy now: each one is a Node process on the h
 - **A login per app** means a password page, a session store and brute-force protection written again in each app, and the family typing a password a dozen times.
 - **A cookie for the whole domain** (`Domain=example.com`) logs you in once, but every subdomain receives it, including the dev server you started last night and the app a friend runs on your tunnel.
 - **A forward-auth portal** (Authelia, tinyauth, oauth2-proxy) sits in a reverse proxy, and to sign you in once for every subdomain it keeps its session in a cookie for the parent domain: the same problem, with a login page on its own origin.
-- **An identity provider or a gate** (Pomerium, Cloudflare Access, Authentik, Keycloak) gives each app its own session, but brings a proxy, a container or a vendor account, and its login page is on another origin. On an iPhone, an app installed on the home screen keeps its own cookies, and a jump to another origin opens a Safari sheet that never comes back to the app.
+- **An identity provider or a gate** (Pomerium, Cloudflare Access, Authentik, Keycloak) can give each app its own session, but brings a proxy, a container or a vendor account, and its login page is on another origin. On an iPhone, an app installed on the home screen keeps its own cookies, and a jump to another origin opens a Safari sheet that never comes back to the app.
 - **Nobody knows who used what.** Logs say a request arrived; they do not answer "did my partner open the budget app this week?" or "when did I last use the recipes app?".
 
 tunnel-sso is the piece in between: a hub that lives inside one of your apps (the one installed on the phone), its own cookie for every app, and an access log you can ask in plain words.
@@ -67,10 +71,14 @@ Without `--walk`, the demo serves the three apps at `http://diet.localhost:4100`
 ## Install
 
 ```sh
-npm install github:rbritta/tunnel-sso#v0.1.0
+npm install tunnel-sso
 ```
 
-Node 22.13 or newer. Nothing else is installed: the library has no dependencies. Pin a tag: without one, npm takes whatever the default branch has. The CLI comes with it: run it from the project's folder as `npx tunnel-sso` (npx finds it in `node_modules/.bin`), or as `./node_modules/.bin/tunnel-sso`; outside the project, `npx` would look for the name on the npm registry instead.
+Node 22.13 or newer. Nothing else is installed: the library has no dependencies.
+
+Releases are immutable on GitHub: their tag and their files cannot be changed, and the `.tgz` of each is the file on npm. To pin what you reviewed, install by commit (`github:rbritta/tunnel-sso#<sha>`), or download `tunnel-sso-0.1.0.tgz` from the [release](https://github.com/rbritta/tunnel-sso/releases), check where it was built with `gh attestation verify tunnel-sso-0.1.0.tgz --repo rbritta/tunnel-sso`, and install that file.
+
+The CLI comes with it: run it from the project's folder as `npx tunnel-sso` (npx finds it in `node_modules/.bin`), or as `./node_modules/.bin/tunnel-sso`.
 
 ## Set up an installation
 
