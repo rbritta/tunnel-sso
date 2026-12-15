@@ -1,6 +1,6 @@
 # tunnel-sso
 
-[![CI](https://github.com/rbritta/tunnel-sso/actions/workflows/ci.yml/badge.svg)](https://github.com/rbritta/tunnel-sso/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/github/license/rbritta/tunnel-sso)](LICENSE)
+[![CI](https://github.com/rbritta/tunnel-sso/actions/workflows/ci.yml/badge.svg)](https://github.com/rbritta/tunnel-sso/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/github/license/rbritta/tunnel-sso?cacheSeconds=86400)](LICENSE)
 
 One login for the small web apps you run at home behind a Cloudflare Tunnel, and a record of who opened which app and when. A Node library with no dependencies: an app wraps its request handler once and its pages are behind the login.
 
