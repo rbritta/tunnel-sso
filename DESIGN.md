@@ -36,7 +36,7 @@ The setting is narrow on purpose: one home machine, many small Node apps, each o
 
 **Questions in plain words.** `tunnel-sso usage` prints, per app, the last visit of each account, and lists visits by account, app and period. The log is a SQLite file anyone can query, but the person asking is usually not going to write SQL.
 
-**Zero dependencies.** `node:http`, `node:crypto`, `node:sqlite` (Node 22.5 or later) and nothing else. A login library is the last place for a supply chain.
+**Zero dependencies.** `node:http`, `node:crypto`, `node:sqlite` (Node 22.13 or later) and nothing else. A login library is the last place for a supply chain.
 
 ## What it gives up
 

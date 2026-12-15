@@ -1,0 +1,42 @@
+name: Bug report
+description: Something does not work the way the README says it does.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Please search the open issues first. A security problem goes through [SECURITY.md](https://github.com/rbritta/tunnel-sso/blob/main/SECURITY.md), not here.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The tunnel-sso version (package.json) or commit.
+      placeholder: 1.2.3 or a commit hash
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The smallest code or the steps that show it. Made-up data only.
+      render: js
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Node version, OS, the browser and device, and whether requests come through a Cloudflare Tunnel.
+      placeholder: Node 24, Ubuntu 24.04, Safari on iPhone (installed app), Cloudflare Tunnel
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Screenshots, console errors or logs. Remove secrets and personal data first.

@@ -1,8 +1,8 @@
 # Roadmap
 
-## 0.1: the specification, working
+## 0.1: the specification, working (done)
 
-Everything in [docs/spec.md](docs/spec.md): installation and configuration, local and cross-origin rules, accounts and brute force, hub and app flows, `protect`, the access log, the CLI and the tests of section 9. A demo with one installation, a hub and two apps on loopback, that a reader can run with one command.
+Everything in [docs/spec.md](docs/spec.md), the CLI, the types and a demo a reader runs with one command.
 
 ## Next
 
