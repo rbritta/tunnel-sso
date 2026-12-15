@@ -2,7 +2,7 @@
 
 What the code must do, precisely enough to write it and its tests. The reasons are in [DESIGN.md](../DESIGN.md); this file is the contract. Words in **must** are tested.
 
-Runtime: Node 22.5 or later (for `node:sqlite`), CommonJS, no dependencies. Public entry: `require('latchkey')` exporting `hub`, `app`, `usage`, `currentAccount`, `detail`, `isLocal`, `isPage`; a `latchkey` binary for the CLI.
+Runtime: Node 22.5 or later (for `node:sqlite`), CommonJS, no dependencies. Public entry: `require('tunnel-sso')` exporting `hub`, `app`, `usage`, `currentAccount`, `detail`, `isLocal`, `isPage`; a `tunnel-sso` binary for the CLI.
 
 ## 1. Installation
 
@@ -10,7 +10,7 @@ An installation is one directory:
 
 ```
 <dir>/
-  latchkey.json            configuration (below), written by the CLI, read by the hub and every app
+  tunnel-sso.json          configuration (below), written by the CLI, read by the hub and every app
   accounts.json            users (scrypt hashes) and root sessions (hashes), atomic writes, mode 0600
   accounts.locks.json      brute-force counters, survive restarts
   hub.db                   authorization codes and app sessions (SQLite, WAL)
@@ -20,7 +20,7 @@ An installation is one directory:
 
 The access log is one more SQLite file, `usage.db`, by default in `<dir>`; several installations **may** point at the same file (section 7), and that is the recommended setup.
 
-`latchkey.json`:
+`tunnel-sso.json`:
 
 ```json
 {
@@ -32,7 +32,7 @@ The access log is one more SQLite file, `usage.db`, by default in `<dir>`; sever
     "recipes": { "origin": "https://recipes.example.com" },
     "budget":  { "origin": "https://budget.example.com", "accounts": ["ana"] }
   },
-  "usage": { "db": "/srv/latchkey/usage.db" },
+  "usage": { "db": "/srv/tunnel-sso/usage.db" },
   "cookies": {
     "hub": "__Host-family-hub",
     "app": "__Host-{app}-session",
@@ -48,7 +48,7 @@ The access log is one more SQLite file, `usage.db`, by default in `<dir>`; sever
 - `apps.<id>.accounts`: optional allow list for that app, a subset of `accounts`.
 - `cookies.previous`: names read as well as the current ones, for renaming without signing anyone out (section 5.4).
 - Every origin **must** be `https://` with no path, except in tests, where `http://127.0.0.1:<port>` is allowed when `NODE_ENV=test` or the option `insecureOrigins: true` is passed in code.
-- Code may override any field: `latchkey.hub({ dir, config: { hub: { origin } } })`. Tests use this for ephemeral ports.
+- Code may override any field: `sso.hub({ dir, config: { hub: { origin } } })`. Tests use this for ephemeral ports.
 
 A configuration error (unknown field, bad name, an app id repeated, an allow list naming an account not in `accounts`) **must** throw at start with the field and the closest valid name. A typo must not switch a rule off.
 
@@ -198,16 +198,16 @@ with indexes on `visit (app, user, last)`, `visit (user, last)`, `page (visit)`,
 ## 8. CLI
 
 ```
-latchkey init <dir> --name <name> --hub <id>=<origin> --internal <url> [--title <text>]
-latchkey app add <dir> <id> <origin> [--accounts a,b]      config entry + secret
-latchkey app remove <dir> <id>                             entry, secret and its app sessions
-latchkey password <dir> <user>                             reads the password from stdin
-latchkey accounts <dir> [--add <user>] [--remove <user>]
-latchkey sessions <dir>                                    who is signed in: user, device, IP, since
-latchkey revoke <dir> [<user>]                             ends root sessions (all, or one user's)
-latchkey usage [--db <file>] [--user <u>] [--app <id>] [--days 30] [--json]
-latchkey cloudflared <dir>                                 prints the ingress lines and the DNS commands, runs nothing
-latchkey doctor <dir> [--cloudflared <config.yml>]
+tunnel-sso init <dir> --name <name> --hub <id>=<origin> --internal <url> [--title <text>]
+tunnel-sso app add <dir> <id> <origin> [--accounts a,b]      config entry + secret
+tunnel-sso app remove <dir> <id>                             entry, secret and its app sessions
+tunnel-sso password <dir> <user>                             reads the password from stdin
+tunnel-sso accounts <dir> [--add <user>] [--remove <user>]
+tunnel-sso sessions <dir>                                    who is signed in: user, device, IP, since
+tunnel-sso revoke <dir> [<user>]                             ends root sessions (all, or one user's)
+tunnel-sso usage [--db <file>] [--user <u>] [--app <id>] [--days 30] [--json]
+tunnel-sso cloudflared <dir>                                 prints the ingress lines and the DNS commands, runs nothing
+tunnel-sso doctor <dir> [--cloudflared <config.yml>]
 ```
 
 - `usage` with no filter prints a table: one row per app, one column per user, each cell the last visit (`today 08:12 · iPhone`, `yesterday`, `14/12`, a year when not this year). With filters it lists visits, newest first, each with its first six pages.

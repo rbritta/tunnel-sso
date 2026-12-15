@@ -1,4 +1,4 @@
-# latchkey
+# tunnel-sso
 
 One login for the small web apps you run at home behind a Cloudflare Tunnel, and a record of who opened which app and when. A Node library with no dependencies: an app adds one line to put its pages behind the login.
 
@@ -13,13 +13,13 @@ Self-hosting a dozen small apps is easy now: each one is a Node process on the h
 - **An identity provider** (Authelia, Authentik, Keycloak, Cloudflare Access) is built for a reverse proxy and a team: containers, an external identity, an email code, and a login page on another origin. On an iPhone, an app installed on the home screen keeps its own cookies, and a jump to another origin opens a Safari sheet that never comes back to the app.
 - **Nobody knows who used what.** Logs say a request arrived; they do not answer "did my partner open the budget app this week?" or "when did I last use the recipes app?".
 
-latchkey is the piece in between: a hub that lives inside one of your apps (the one installed on the phone), its own cookie for every app, and an access log you can ask questions in plain words.
+tunnel-sso is the piece in between: a hub that lives inside one of your apps (the one installed on the phone), its own cookie for every app, and an access log you can ask questions in plain words.
 
 ## What it does
 
 - **One password, many apps.** The password is typed only at the hub. Every other app gets its own `__Host-` cookie through an authorization-code exchange with PKCE: already signed in at the hub, opening another app is a redirect, not a form.
 - **Installations.** One hub with its accounts and its apps is an installation. Two installations on the same machine share nothing: the family's apps with two accounts, the admin tools with one, and a bug in one cannot open the other.
-- **Who opened what.** Every request with an account extends a *visit*: app, account, device, from when to when, and the pages opened. `latchkey usage` answers "last time each account opened each app" and lists the visits of one account or one app. Writes (anything but GET and HEAD) are audited apart, with the status code and whatever detail the app adds.
+- **Who opened what.** Every request with an account extends a *visit*: app, account, device, from when to when, and the pages opened. `tunnel-sso usage` answers "last time each account opened each app" and lists the visits of one account or one app. Writes (anything but GET and HEAD) are audited apart, with the status code and whatever detail the app adds.
 - **The machine itself is let in.** A request born on the host (a bot, a headless browser, a test) that did not come through the tunnel needs no account, and a web page open on the same machine cannot use that door.
 - **Rules for a shared parent domain.** No cookie for the whole domain, no reads by a sibling subdomain (script, fetch, frame), writes only from an app of the same installation, HSTS on every answer.
 - **Brute force costs the attacker, not the user.** Five wrong passwords lock that IP for fifteen minutes, never the account; wrong answers wait longer and longer; the locks survive a restart.
@@ -28,14 +28,14 @@ latchkey is the piece in between: a hub that lives inside one of your apps (the 
 
 ```js
 const http = require('node:http');
-const latchkey = require('latchkey');
+const sso = require('tunnel-sso');
 
 // in the app that hosts the hub (the one installed on the phone)
-const hub = latchkey.hub({ dir: '/srv/latchkey/family' });
+const hub = sso.hub({ dir: '/srv/tunnel-sso/family' });
 http.createServer(hub.protect(handler, { public: [/^\/favicon\.png$/, /^\/manifest\.webmanifest$/] })).listen(3100, '127.0.0.1');
 
 // in every other app of the installation
-const app = latchkey.app({ dir: '/srv/latchkey/family', id: 'recipes' });
+const app = sso.app({ dir: '/srv/tunnel-sso/family', id: 'recipes' });
 http.createServer(app.protect(handler)).listen(3101, '127.0.0.1');
 
 function handler(req, res) {
@@ -45,12 +45,12 @@ function handler(req, res) {
 ```
 
 ```
-$ latchkey password /srv/latchkey/family ana        # reads the password from stdin
-$ latchkey usage
-App        ana                     bob
-Budget     today 08:12 · iPhone    -
-Recipes    yesterday 21:40 · iPhone today 07:58 · Windows
-$ latchkey usage --account ana --app recipes --days 30
+$ tunnel-sso password /srv/tunnel-sso/family ana        # reads the password from stdin
+$ tunnel-sso usage
+App        ana                       bob
+Budget     today 08:12 · iPhone      -
+Recipes    yesterday 21:40 · iPhone  today 07:58 · Windows
+$ tunnel-sso usage --account ana --app recipes --days 30
 ```
 
 ## Limits

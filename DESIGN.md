@@ -1,6 +1,6 @@
 # Design
 
-Why latchkey is built the way it is, what it gives up for that, and where it sits next to other tools.
+Why tunnel-sso is built the way it is, what it gives up for that, and where it sits next to other tools.
 
 The setting is narrow on purpose: one home machine, many small Node apps, each on its own subdomain through a Cloudflare Tunnel, used by a handful of people, some of them on phones with the apps installed on the home screen. Every decision below comes from a failure seen in that setting.
 
@@ -16,7 +16,7 @@ The setting is narrow on purpose: one home machine, many small Node apps, each o
 
 **The machine itself is let in, and only the machine.** Bots, headless browsers and tests on the host call the apps without an account. "Local" means all three: no header the Cloudflare edge adds (`cf-connecting-ip`, `cf-ray`, `x-forwarded-*`), a `Host` that is a loopback name (a DNS-rebinding page has its own name in `Host`), and a loopback socket. A web page open in a browser on the same machine also talks to `localhost`; the browser says where it came from (`Sec-Fetch-Site`, `Origin`), and a cross-site request is refused before it reaches the app. The original deployment learned this from a review that found a foreign page could include `http://localhost:3116/state.js` as a script and read it.
 
-**A sibling subdomain cannot read.** A page on any other subdomain of the same parent is *same-site*, so the browser sends it the app's `SameSite=Lax` cookie on some requests. latchkey refuses, for a signed-in request from another origin, every destination that hands content to a script: `script`, `worker`, `serviceworker`, `sharedworker`, `empty` (fetch), `iframe`, `frame`, `object`, `embed`. Top-level navigation from one app to another (a link) and images still work.
+**A sibling subdomain cannot read.** A page on any other subdomain of the same parent is *same-site*, so the browser sends it the app's `SameSite=Lax` cookie on some requests. tunnel-sso refuses, for a signed-in request from another origin, every destination that hands content to a script: `script`, `worker`, `serviceworker`, `sharedworker`, `empty` (fetch), `iframe`, `frame`, `object`, `embed`. Top-level navigation from one app to another (a link) and images still work.
 
 **Writes prove where they came from, instead of carrying a CSRF token.** Any method other than GET, HEAD and OPTIONS must come with no `Origin` (not a browser, so no cookie of anyone) or with the origin of an app of the same installation, and never with `Sec-Fetch-Site: cross-site`. One app posting to another in the same installation (a form in one that records in the other) is a real case and stays allowed. The original deployment used a hash in the write path as a secret until it was removed; once paths are guessable, the origin is the lock.
 
@@ -34,7 +34,7 @@ The setting is narrow on purpose: one home machine, many small Node apps, each o
 
 **Who opened what is part of the login, not of each app.** The access log hangs on the one place that knows the account of every request. A visit is one row per app, account and device, extended by every request and closed after 30 minutes of silence; each navigation adds a page row with its path. A tab that polls for changes keeps its visit open while it is on screen, which is what "was looking at it" means. The same row is rewritten at most once a minute; a page is written at once. Writes are audited apart, row by row, with status, duration and a detail the app adds. A failure to log never fails the request.
 
-**Questions in plain words.** `latchkey usage` prints, per app, the last visit of each account, and lists visits by account, app and period. The log is a SQLite file anyone can query, but the person asking is usually not going to write SQL.
+**Questions in plain words.** `tunnel-sso usage` prints, per app, the last visit of each account, and lists visits by account, app and period. The log is a SQLite file anyone can query, but the person asking is usually not going to write SQL.
 
 **Zero dependencies.** `node:http`, `node:crypto`, `node:sqlite` (Node 22.5 or later) and nothing else. A login library is the last place for a supply chain.
 
@@ -58,4 +58,4 @@ These are mature tools with far more features. Check each row against the tool's
 | Authentik, Keycloak | Full self-hosted identity providers (OpenID Connect, SAML, users, groups, flows) | many users, many kinds of apps, standards to speak |
 | oauth2-proxy, Pomerium | Identity-aware proxies in front of apps, with identity from an external provider | you already have an identity provider and want a proxy to enforce it |
 
-latchkey is smaller and opinionated about the home case: no proxy and no container, the hub inside an app so installed phone apps keep working, a cookie per app on a shared domain, the machine itself let in safely, and an access log that answers who used what.
+tunnel-sso is smaller and opinionated about the home case: no proxy and no container, the hub inside an app so installed phone apps keep working, a cookie per app on a shared domain, the machine itself let in safely, and an access log that answers who used what.
