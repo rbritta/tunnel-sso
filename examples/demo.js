@@ -57,7 +57,12 @@ const page = (name, origins) => (req, res) => {
 
 async function serve(handler, port) {
   const server = http.createServer(handler);
-  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+  await new Promise((resolve, reject) => {
+    server.once('error', (err) => reject(err.code === 'EADDRINUSE'
+      ? new Error(`port ${port} is taken: stop what runs there, or try node examples/demo.js --walk, which uses free ports`)
+      : err));
+    server.listen(port, '127.0.0.1', resolve);
+  });
   return server;
 }
 
@@ -188,4 +193,4 @@ async function mainDemo() {
   }
 }
 
-mainDemo().catch((err) => { console.error(err); process.exitCode = 1; });
+mainDemo().catch((err) => { console.error(err.message.startsWith('port ') ? `demo: ${err.message}` : err); process.exit(1); });

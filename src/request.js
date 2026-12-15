@@ -33,6 +33,17 @@ function isLocalFromElsewhere(req) {
   return h.origin !== undefined && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(String(h.origin));
 }
 
+/**
+ * A local write a browser sent from another page than this origin's own: a form or a fetch of a page on another
+ * port of localhost (a dev server, a notebook) is same-site, so the rule above lets it through, but the browser
+ * says where it came from in `Sec-Fetch-Site`. Programs on the machine send no `Sec-Fetch-*`, and pass.
+ */
+function isLocalWriteFromElsewhere(req) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return false;
+  const site = (req.headers || {})['sec-fetch-site'];
+  return site !== undefined && site !== 'same-origin' && site !== 'none';
+}
+
 /** The client's address: what the Cloudflare edge reports, else the socket's. */
 const clientIp = (req) => String((req.headers && req.headers['cf-connecting-ip'])
   || (req.socket && req.socket.remoteAddress) || '').slice(0, 64) || null;
@@ -58,16 +69,21 @@ function addressKey(ip) {
 }
 
 /**
- * A request target `protect` can judge: a path that starts with one slash and has no backslash and no `.` or `..`
- * segment, written or percent-encoded. The decision is made on the parsed URL, the handler routes on the raw one,
- * and these are the only ways the two can name different paths.
+ * A request target `protect` can judge: a path that starts with one slash, with no `#` (a browser never sends one),
+ * no backslash and no NUL, and no `.` or `..` segment, written, percent-encoded, or appearing once the path is
+ * decoded (`..%2f`). The decision is made on the parsed URL and the handler routes on the raw one, often decoding
+ * it first: these are the ways the two can name different paths.
  */
 function isCleanTarget(target) {
   const s = String(target ?? '');
-  const end = s.search(/[?#]/);
+  if (s.includes('#')) return false;
+  const end = s.indexOf('?');
   const p = end === -1 ? s : s.slice(0, end);
-  if (!p.startsWith('/') || p.startsWith('//') || /\\|%5c/i.test(p)) return false;
-  return !p.split('/').some((segment) => /^(?:\.|%2e){1,2}$/i.test(segment));
+  if (!p.startsWith('/') || p.startsWith('//') || /\\|%5c|%00/i.test(p)) return false;
+  const dots = (segment) => /^\.{1,2}$/.test(segment);
+  // what any decoder makes of the dots and the slashes, even one that leaves a malformed escape as it is
+  const decoded = p.replace(/%(2e|2f)/gi, (m) => String.fromCharCode(parseInt(m.slice(1), 16)));
+  return !decoded.split('/').some(dots);
 }
 
 /** A short name for the device, from the user agent. */
@@ -129,7 +145,7 @@ function isWriteAllowed(req, origins) {
  */
 function safeNext(value, reserved = []) {
   const s = String(value ?? '');
-  if (!/^\/(?![/\\])[\x21-\x5b\x5d-\x7e]*$/.test(s) || s.length > 512 || !isCleanTarget(s)) return '/';
+  if (!/^\/(?![/\\])[\x21-\x5b\x5d-\x7e]*$/.test(s) || s.length > 512 || !isCleanTarget(s.split('#')[0])) return '/';
   return reserved.some((prefix) => s === prefix || s.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`) || s.startsWith(`${prefix}?`)) ? '/' : s;
 }
 
@@ -150,6 +166,7 @@ function cookie(name, value, maxAgeSeconds, { domain } = {}) {
 }
 
 module.exports = {
-  LOOPBACK_HOSTS, isLocal, isLocalFromElsewhere, clientIp, addressKey, isCleanTarget, deviceOf, isPage,
-  isReadFromOtherOrigin, isWriteAllowed, safeNext, readCookie, cookie, hostName,
+  LOOPBACK_HOSTS, isLocal, isLocalFromElsewhere,
+  isLocalWriteFromElsewhere, clientIp, addressKey, isCleanTarget, deviceOf, isPage,
+  isReadFromOtherOrigin, isWriteAllowed, safeNext, readCookie, cookie,
 };

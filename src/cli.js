@@ -76,11 +76,12 @@ function saveRaw(dir, raw, { insecure = true } = {}) {
   writeFileAtomic(path.join(dir, CONFIG_FILE), `${JSON.stringify(raw, null, 2)}\n`, 0o644);
 }
 
+/** A new secret for an app; one left behind by an earlier app of the same id is replaced, never reused. */
 function writeSecret(dir, id) {
   const file = path.join(dir, 'apps', id, 'secret');
-  if (fs.existsSync(file)) return false;
+  const left = fs.existsSync(file);
   writeFileAtomic(file, `${newToken()}\n`, 0o600);
-  return true;
+  return left;
 }
 
 // ── commands ─────────────────────────────────────────────────────────────────
@@ -117,8 +118,8 @@ function appCommand(args, out) {
     if (Object.hasOwn(raw.apps, id)) throw new Refused(`app "${id}" already exists`);
     raw.apps[id] = { origin, ...(list(options.accounts) ? { accounts: list(options.accounts) } : {}), ...(options.title ? { title: options.title } : {}) };
     saveRaw(dir, raw, { insecure: !!options.insecure });
-    writeSecret(dir, id);
-    return out(`added ${id} (${origin}); its secret is ${path.join(dir, 'apps', id, 'secret')}\nrestart the hub so it knows the app`);
+    const replaced = writeSecret(dir, id);
+    return out(`added ${id} (${origin}); its secret is ${path.join(dir, 'apps', id, 'secret')}${replaced ? ' (a new one: the secret an earlier app left there was replaced)' : ''}\nrestart the hub so it knows the app`);
   }
   if (sub === 'remove') {
     const { positional: [dir, id] } = parse(rest, {});
@@ -130,20 +131,21 @@ function appCommand(args, out) {
       const near = closest(id, Object.keys(raw.apps || {}));
       throw new Refused(`app "${id}" is not in the installation${near ? ` (did you mean "${near}"?)` : ''}`);
     }
-    // the sessions first, then the folder, then the configuration: a step that fails leaves the app listed, and
-    // running the command again finishes the job
+    // the sessions first, then the folder, then the configuration: a folder that cannot go leaves the app listed
+    // (the hub, restarted, still knows it, and app add cannot reuse its secret), and running the command again
+    // finishes the job
     if (fs.existsSync(path.join(dir, 'hub.db'))) {
       const db = openHubDb(dir);
       try { db.prepare('DELETE FROM app_session WHERE app = ?').run(id); db.prepare('DELETE FROM code WHERE app = ?').run(id); } finally { db.close(); }
     }
     let left = null;
     try { fs.rmSync(folder, { recursive: true, force: true, maxRetries: 3 }); } catch (err) { left = err; }
-    if (configured) { delete raw.apps[id]; saveRaw(dir, raw); }
     if (left) {
-      out(`removed ${id} and its sessions; ${folder} could not be deleted (${left.code || left.message}): stop the app and delete it, or run this again`);
-    } else {
-      out(`removed ${id}, its secret and its sessions; restart the hub`);
+      out(`ended the sessions of ${id}, but ${folder} could not be deleted (${left.code || left.message}), so ${id} stays in the configuration: stop the app and run this again`);
+      return undefined;
     }
+    if (configured) { delete raw.apps[id]; saveRaw(dir, raw); }
+    out(`removed ${id}, its secret and its sessions; restart the hub`);
     return undefined;
   }
   throw new UsageError(`app takes add or remove${sub ? `, not "${sub}"` : ''}`);
@@ -248,6 +250,7 @@ const stamp = (ms) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
 function sessions(args, out) {
   const { positional: [dir] } = parse(args, {});
   need(dir, '<dir>');
+  readRaw(dir);
   const list = accountStore(dir).sessions().sort((a, b) => b.created - a.created);
   if (!list.length) return out('nobody is signed in');
   out(`${'user'.padEnd(16)}${'device'.padEnd(10)}${'ip'.padEnd(40)}since (UTC)`);
@@ -260,13 +263,21 @@ function unlock(args, out) {
   readRaw(dir);
   const lifted = lockStore(path.join(dir, 'accounts.locks.json'), { log: () => {} }).unlock(ip ? addressKey(ip) : null);
   out(ip ? `${lifted ? 'lifted the lock' : 'no lock'} on ${addressKey(ip)}; the hub sees it at the next sign-in`
-    : `${lifted} lock(s) lifted, and every counter cleared; the hub sees it at the next sign-in`);
+    : `${lifted} lock(s) lifted, and every counter cleared (addresses, devices, users and the hour's count); the hub sees it at the next sign-in`);
 }
 
 function revoke(args, out) {
   const { positional: [dir, user] } = parse(args, {});
   need(dir, '<dir>');
+  const raw = readRaw(dir);
   const accounts = accountStore(dir);
+  if (user) {
+    const known = [...new Set([...(raw.accounts || []), ...accounts.users()])];
+    if (!known.includes(user)) {
+      const near = closest(user, known);
+      throw new Refused(`"${user}" is not an account here${near ? ` (did you mean "${near}"?)` : ''}`);
+    }
+  }
   const ended = accounts.revoke(user);
   endOrphans(dir, accounts);
   out(`${ended.length} session(s) ended${user ? ` for ${user}` : ''}; apps notice within a minute`);
@@ -415,9 +426,17 @@ const throughTheTunnel = (host) => ({
 });
 
 const PROBE_PATH = '/tunnel-sso-doctor';
+
+/**
+ * The machine's addresses on its networks, IPv4 and IPv6. IPv6 link-local ones (fe80::/10) are left out: they need
+ * the interface in the address, and a server bound to every address answers on the others too.
+ */
+const networkAddresses = () => Object.values(os.networkInterfaces()).flat()
+  .filter((i) => i && !i.internal && (i.family === 'IPv4' || (i.family === 'IPv6' && !/^fe[89ab]/i.test(i.address))))
+  .map((i) => i.address);
 const why = (err) => (err.cause ? err.cause.code || err.cause.message : err.code || err.message);
 
-async function doctor(args, out) {
+async function doctor(args, out, { addresses = networkAddresses() } = {}) {
   const { positional: [dir], options } = parse(args, { cloudflared: 'value', insecure: 'boolean' });
   need(dir, '<dir>');
   let failed = 0;
@@ -435,8 +454,12 @@ async function doctor(args, out) {
     let text = null;
     try { text = fs.readFileSync(file, 'utf8').trim(); } catch { /* reported below */ }
     if (!isToken(text)) { report(false, `the secret of ${id} is missing or malformed: tunnel-sso app remove, then app add`); continue; }
+    if (process.platform === 'win32') continue;
     const mode = fs.statSync(file).mode & 0o777;
-    report(process.platform === 'win32' || (mode & 0o077) === 0, `the secret of ${id} ${process.platform === 'win32' ? 'exists' : `has mode ${mode.toString(8)} (0600 expected)`}`);
+    report((mode & 0o077) === 0, `the secret of ${id} has mode ${mode.toString(8)} (0600 expected)`);
+  }
+  if (process.platform === 'win32') {
+    out(`skip  who may read the secrets: Windows keeps no file modes, so keep ${path.resolve(dir)} where only the user that runs the apps can read`);
   }
   const hubHost = new URL(config.hub.origin).host;
   try {
@@ -469,13 +492,14 @@ async function doctor(args, out) {
   } else if (Object.keys(config.apps).length) {
     out(`skip  the apps: give --cloudflared <config.yml> to check that each one asks for sign-in`);
   }
-  const addresses = Object.values(os.networkInterfaces()).flat().filter((i) => i && !i.internal && i.family === 'IPv4').map((i) => i.address);
   const probes = await Promise.all([...ports].map(async (port) => {
-    const answers = await Promise.all(addresses.map((address) => tryConnect(address, port)));
-    return { port, open: addresses.filter((_, i) => answers[i]) };
+    const [v4, v6, ...answers] = await Promise.all(['127.0.0.1', '::1', ...addresses].map((address) => tryConnect(address, port)));
+    return { port, here: v4 || v6, open: addresses.filter((_, i) => answers[i]) };
   }));
-  for (const { port, open } of probes) {
-    report(!open.length, open.length ? `port ${port} answers on ${open.join(', ')}: listen on 127.0.0.1 only, or the network reaches the app around the tunnel` : `port ${port} answers on loopback only`);
+  for (const { port, here, open } of probes) {
+    if (open.length) report(false, `port ${port} answers on ${open.join(', ')}: listen on 127.0.0.1 only, or the network reaches the app around the tunnel`);
+    else if (here) report(true, `port ${port} answers on loopback only`);
+    else out(`skip  port ${port}: nothing answers there on loopback`);
   }
   if (failed) throw new Refused(`${failed} check(s) failed`);
 
@@ -500,7 +524,7 @@ async function doctor(args, out) {
 
 // ── entry ────────────────────────────────────────────────────────────────────
 
-async function main(argv, { out = (line, o = {}) => process.stdout.write(`${line}${o.newline === false ? '' : '\n'}`), err = (line) => process.stderr.write(`${line}\n`), stdin = process.stdin, now } = {}) {
+async function main(argv, { out = (line, o = {}) => process.stdout.write(`${line}${o.newline === false ? '' : '\n'}`), err = (line) => process.stderr.write(`${line}\n`), stdin = process.stdin, now, addresses } = {}) {
   const [command, ...args] = argv;
   try {
     switch (command) {
@@ -513,7 +537,7 @@ async function main(argv, { out = (line, o = {}) => process.stdout.write(`${line
       case 'unlock': unlock(args, out); break;
       case 'usage': usageCommand(args, out, { now }); break;
       case 'cloudflared': cloudflared(args, out); break;
-      case 'doctor': await doctor(args, out); break;
+      case 'doctor': await doctor(args, out, addresses ? { addresses } : {}); break;
       case undefined: case 'help': case '--help': case '-h': out(HELP.trimEnd()); break;
       default: {
         const near = closest(command, COMMANDS);

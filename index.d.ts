@@ -6,8 +6,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 /** Who a protected request belongs to, as `protect` sets it on `req.account`. */
 export interface Account {
   /**
-   * The signed-in account; null for the machine itself with no session (then `local` is true) and on a public path
-   * (then `local` is absent).
+   * The signed-in account; null for the machine itself with no session, and on a public path (there `local` is true
+   * for the machine itself and absent through the tunnel).
    */
   user: string | null;
   /** Present and true when the request was born on this machine and did not come through the tunnel. */
@@ -58,6 +58,8 @@ export interface Strings {
   tryAgain: string;
   /** The 500 when the sign-in machinery itself failed. */
   signinFailed: string;
+  /** A sign-out in an app that could not reach the hub: the session stays open there. */
+  signoutFailed: string;
   /** The 500 when the handler threw or rejected. */
   failed: string;
   /** The 400 for a path `protect` refuses to judge (`..`, a backslash, `//`). */

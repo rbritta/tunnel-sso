@@ -20,12 +20,12 @@ tunnel-sso is the piece in between: a hub that lives inside one of your apps (th
 
 ## What it does
 
-- **One password, many apps.** The password is typed only at the hub. Every other app gets its own `__Host-` cookie through an authorization code with PKCE: already signed in at the hub, opening another app is a few redirects (four 303s), not a form.
+- **One password, many apps.** The password is typed only at the hub. Every other app gets its own `__Host-` cookie through the OAuth 2.0 authorization code flow with PKCE, the code exchanged over loopback with a secret per app: already signed in at the hub, opening another app is two jumps (to the hub and back, four 303s), not a form.
 - **Installations.** One hub with its accounts and its apps is an installation. Two installations on the same machine share nothing: the family's apps with two accounts, the admin tools with one, and a bug in one cannot open the other.
 - **Who opened what.** Every request with an account extends a *visit*: app, account, device, from when to when, and the pages opened. `tunnel-sso usage` answers "the last time each account opened each app" and lists the visits of one account or one app. Writes (anything but GET and HEAD) are audited apart, with the status code and whatever detail the app adds.
-- **The machine itself is let in.** A request born on the host (a bot, a headless browser, a test) that did not come through the tunnel needs no account, and a web page open on the same machine cannot use that door. An app that needs no such access closes it with `local: false`.
-- **Rules for a shared parent domain.** No cookie for the whole domain, no reads by a sibling subdomain (script, fetch, frame), writes only from an app of the same installation, HSTS on every answer through the tunnel, and `Cache-Control: private, no-store` on every signed-in answer unless the app says otherwise.
-- **Brute force costs the attacker, not the family.** One attempt at a time per address and per name; five wrong passwords lock that address (an IPv6 /64) for fifteen minutes, never the account; wrong answers wait longer and longer. A browser that signed in before keeps a turn of its own, so an attack on the household's address does not lock the family out. The counters survive a restart, and `tunnel-sso unlock` lifts a lock.
+- **The machine itself is let in.** A request born on the host (a bot, a headless browser, a test) that did not come through the tunnel needs no account. A web page open in a browser on the same machine cannot use that door: the browser says where the request came from (`Sec-Fetch-Site`, `Origin`). An app that needs no such access closes it with `local: false`.
+- **Rules for a shared parent domain.** No cookie for the whole domain; no reads by a sibling subdomain (script, fetch, frame), refused by Fetch Metadata; writes only from an app of the same installation, so CSRF is stopped by `Origin` and `Sec-Fetch-Site` with no tokens; HSTS on every answer through the tunnel; and `Cache-Control: private, no-store` on every signed-in answer unless the app says otherwise.
+- **Brute force costs the attacker, not the family.** One attempt at a time per address and per name; five wrong passwords lock that address (an IPv6 /64) for fifteen minutes, never the account; wrong answers wait longer and longer. A browser that signed in before keeps a turn of its own, so an attack on the household's address does not lock the family out. The counters survive a restart, and `tunnel-sso unlock` lifts a lock. What this leaves an attacker, and a new phone during an attack, is under [Limits](#limits).
 - **Small.** Zero runtime dependencies, CommonJS, Node 22.13+, SQLite through Node's own `node:sqlite`, types included, a CLI that sets up an installation and checks it.
 
 ## Try it
@@ -147,7 +147,9 @@ http.createServer(app.protect(web)).listen(3101, '127.0.0.1');
 
 `protect` answers the login routes (`/signin`, `/signout`, and `/sso/...` for the exchange), checks the session and the rules below, sets `req.account` and calls the handler. A page asked for while signed out goes to the hub and comes back to the same path; a call that is not a page gets `401 { "signin": true }`, so a front end can reload. A sign-out button is a form that posts to `/signout`, in any app; it signs that device out of every app of the installation. An error the handler throws, or a promise it rejects, becomes a 500 and a log line, never a crash.
 
-The options of `protect`: `public`, paths served with no login (`req.account` is `{ user: null }` there); `onlyHost`, for a process that also serves hosts outside the installation, which pass through untouched; `local: false`, to close the machine's door for that handler. WebSocket upgrades do not go through a request handler, so `protect` does not cover them: check `app.session(req)` and the `Origin` in the `upgrade` handler.
+The options of `protect`: `public`, paths served with no login (`req.account` is `{ user: null }` there, and `{ user: null, local: true }` for the machine itself); `onlyHost`, for a process that also serves hosts outside the installation, which pass through untouched; `local: false`, to close the machine's door for that handler. WebSocket upgrades do not go through a request handler, so `protect` does not cover them: check `app.session(req)` and the `Origin` in the `upgrade` handler.
+
+**Installed apps and service workers.** A web app installed on the home screen usually has a service worker. It must send `/signin`, `/signout` and everything under `/sso/` to the network, never to its cache, and it must not answer a page from its cache when the network answers with a redirect to sign in. Put the manifest and its icons in `public`: browsers fetch the manifest without cookies.
 
 Deep in the code, `sso.currentAccount()` says who the request in progress belongs to, and `sso.detail({ record: 42, action: 'delete' })` adds fields to the access log's row of the write in progress. Both work across `await` and in `req.on('data')`.
 
@@ -160,6 +162,8 @@ const hub = sso.hub({
   colors: { accent: '#2f9e44' },
 });
 ```
+
+A color is a CSS color (`#2f9e44`, a name, `rgb(...)`, `hsl(...)`, `oklch(...)`); anything else stops `hub()` or `app()` at start with a `ConfigError`. Give every app the same `strings`: the notices of an app (the hub did not answer, an account it does not allow) are its own.
 
 ## Who opened what
 
@@ -191,8 +195,8 @@ for (const v of usage.visits({ db: '/srv/tunnel-sso/family/usage.db', user: 'ana
 | A write whose `Origin` is not an app of the same installation, or marked `cross-site` | 403 |
 | A form on another app of the same installation posting here | allowed |
 | Born on the machine: no tunnel headers, a loopback `Host` and a loopback socket | in, as `{ user: null, local: true }` |
-| On the machine, but a browser page from elsewhere (`Sec-Fetch-Site: cross-site`, a foreign `Origin`), or a read from another origin (a page on another port of `localhost`) | 403 |
-| A path with `..` or `.` segments (written or encoded), a backslash, or starting with `//` | 400, public paths included |
+| On the machine, but a write a browser sent from another page (`Sec-Fetch-Site` other than `same-origin`, a page on another port of `localhost` included), a cross-site request, or a read from another origin | 403 |
+| A path with `..` or `.` segments (written, encoded, or once decoded, as in `..%2f`), a backslash, NUL, or starting with `//` | 400, public paths included |
 | Signed in, through the tunnel | the answer carries `Cache-Control: private, no-store` unless the app set its own |
 | Two sign-in attempts at once from one address, or for one name | the second gets 429, try again in a moment |
 | Five wrong passwords from one address in 15 minutes | that address (an IPv6 /64) waits 15 minutes; the account is never locked, and a browser that signed in before still gets in |
@@ -234,14 +238,17 @@ tunnel-sso doctor <dir> [--cloudflared <config.yml>] [--insecure]
 ## Limits
 
 - **One machine.** Sessions, codes and the access log are SQLite files next to the accounts. Several processes on the same host are fine; several hosts are not.
-- **`node:sqlite` is still experimental in Node**: some versions print a warning about it, and its API may change between Node releases.
+- **`node:sqlite` is still experimental in Node.** Node 22 and 24 print an `ExperimentalWarning` when it loads (start the app with `node --disable-warning=ExperimentalWarning` to hide it; the CLI and the demo hide it themselves), and its API may change between Node releases.
+- **One version in every process.** The hub and the apps of an installation speak to each other over loopback: upgrade tunnel-sso in all of them together, and restart them all.
 - **Phones.** Install the hub's app on the home screen, not the others: an installed web app keeps its own cookies, and a jump to the hub opens a sheet that does not come back. The other apps work best in the browser, where the jump returns.
 - **Node apps.** Protection wraps a `node:http` request handler. Apps in other languages wait for the proxy mode on the [roadmap](TODO.md).
 - **Passwords only.** No second factor and no passkeys yet; both are on the roadmap.
+- **The account is never locked, by choice.** Locking it would let anyone lock the family out. The price: an attacker who spreads over many addresses (an IPv6 /48 holds 65,536 /64s) is held only by the one-at-a-time turn per name and the delays, which still allow tens of thousands of guesses a day against one account. Use long passwords, and consider a Cloudflare rate-limiting rule on `POST /signin` of the hub. While such an attack lasts, a browser that never signed in shares the name's turn with the attacker and may be told to try again in a moment; a browser that signed in before has a turn of its own.
+- **Browsers that send Fetch Metadata.** Refusing reads by a sibling subdomain, and a page on the machine using its door, rests on `Sec-Fetch-*` and `Origin`, which current browsers send (Safari since 16.4). An older browser gets neither refusal. Signed-in answers carry no `X-Content-Type-Options`, `Cross-Origin-Resource-Policy` or `X-Frame-Options` by default, since they can break an app: an app that must serve such browsers sets them itself.
 - **Accounts by command line.** No admin page and no self-service reset: the owner of the machine sets the passwords.
 - **Not an identity provider for other software.** The hub speaks to the apps of its installation over loopback, not OpenID Connect to the world.
 - **Trust in the edge.** The client IP and the "came through the tunnel" signal are headers the Cloudflare edge sets. Behind another proxy, the local test needs that proxy to add `X-Forwarded-For`.
-- **The machine's door.** Any request the machine makes is the machine: an app that fetches URLs a visitor gives it (a link preview, an image proxy) must refuse loopback targets, or the other apps close the door with `local: false`. [DESIGN.md](DESIGN.md) has the details.
+- **The machine's door and SSRF.** Any request the machine makes is the machine: an app that fetches URLs a visitor gives it (a link preview, an image proxy: server-side request forgery) must refuse loopback targets, or the other apps close the door with `local: false`. [DESIGN.md](DESIGN.md) has the details.
 - **WebSocket upgrades** are not covered by `protect`; a server that accepts them checks the session itself.
 
 ## Develop

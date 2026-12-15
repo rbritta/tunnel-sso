@@ -192,12 +192,23 @@ function accountStore(dir, { allowed = () => true, now = Date.now } = {}) {
     file.update((d) => { d.sessions = d.sessions.map((x) => (x.hash === hash ? { ...x, expires: Math.min(x.expires, t) } : x)); });
   }
 
-  /** Ends every root session, or one user's; returns the hashes that ended. */
+  /**
+   * Ends every root session, or one user's, and the trust of their devices (the device cookie carries the time of
+   * the last revocation and of the last password); returns the hashes that ended.
+   */
   function revoke(user) {
-    const ended = file.read().sessions.filter((s) => user === undefined || s.user === user).map((s) => s.hash);
-    if (ended.length) endRoots(ended);
+    const t = now();
+    let ended = [];
+    file.update((d) => {
+      ended = d.sessions.filter((s) => user === undefined || s.user === user).map((s) => s.hash);
+      d.sessions = d.sessions.filter((s) => !ended.includes(s.hash));
+      for (const u of Object.keys(d.users)) if (user === undefined || u === user) d.users[u] = { ...d.users[u], revoked: t };
+    });
     return ended;
   }
+
+  /** What a device cookie of `user` is bound to: it stops counting once the password changes or the user is revoked. */
+  const epochOf = (user) => { const u = file.read().users[user]; return u ? `${u.changed || 0}:${u.revoked || 0}` : null; };
 
   /** Sets a password, creating the user if needed, and ends that user's root sessions. */
   async function setPassword(user, password) {
@@ -231,7 +242,7 @@ function accountStore(dir, { allowed = () => true, now = Date.now } = {}) {
   const passwordOf = (user) => (USER.test(String(user)) ? (file.read().users[user] || {}).password || null : null);
   const sessions = () => file.read().sessions.filter((s) => s.expires > now() && file.read().users[s.user]);
 
-  return { file, rootOf, rootByHash, openRoot, endRoots, endRootAt, revoke, setPassword, rehash, removeUser, users, passwordOf, sessions };
+  return { file, rootOf, rootByHash, openRoot, endRoots, endRootAt, revoke, epochOf, setPassword, rehash, removeUser, users, passwordOf, sessions };
 }
 
 // ── brute force ──────────────────────────────────────────────────────────────
@@ -286,7 +297,7 @@ function lockStore(file, { now = Date.now, log = (line) => console.error(line) }
   };
   const lockedIn = (map, key, t) => { const v = map.get(key); return v && v.until && v.until > t ? v.until : 0; };
 
-  /** When the address's lock ends (ms), or 0 when it is not locked. */
+  /** When the address's lock ends (ms), or 0 when it is not locked: what the tests read, the hub asks begin(). */
   function lockedUntil(ip, t = now()) {
     load();
     return lockedIn(byIp, ip, t);
@@ -333,6 +344,7 @@ function lockStore(file, { now = Date.now, log = (line) => console.error(line) }
 
   /** Counts a wrong answer and returns how long it waits before its turn ends (`release` after that). */
   function failed(turn, t = now()) {
+    load(); // the CLI may have unlocked while this attempt was in its scrypt: count on what the file says now
     const wait = delay(turn, t);
     if (turn.trusted) {
       const v = count(byDevice, turn.device, LIMITS.device.windowMs, t);
@@ -355,23 +367,28 @@ function lockStore(file, { now = Date.now, log = (line) => console.error(line) }
 
   /** A right answer clears the user's (and the device's) counter; the address keeps its errors until they age out. */
   function succeeded(turn) {
+    load();
     byUser.delete(turn.user);
     if (turn.device) byDevice.delete(turn.device);
     save();
     turn.release();
   }
 
-  /** Lifts the lock of one address (its key), or of every address and device. Returns how many were lifted. */
+  /**
+   * Lifts the lock of one address (its key), or clears every counter: addresses, devices, users and the hour's
+   * count behind the storm delay. Returns how many locks were lifted.
+   */
   function unlock(ip = null) {
     load();
     let n = 0;
-    for (const map of ip === null ? [byIp, byDevice] : [byIp]) {
+    for (const map of ip === null ? [byIp, byDevice, byUser] : [byIp]) {
       for (const [k, v] of map) {
         if (ip !== null && k !== ip) continue;
         if (v.until && v.until > now()) n++;
         map.delete(k);
       }
     }
+    if (ip === null) everyone = [];
     save();
     return n;
   }

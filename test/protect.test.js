@@ -24,6 +24,17 @@ function local(port, pathName, { method = 'GET', headers = {}, body } = {}) {
 
 const TUNNEL = { 'cf-ray': '8f0000000000-GRU', 'cf-connecting-ip': '203.0.113.7' };
 
+test('a public path given as a /g or /y RegExp matches every time, not every other time', async () => {
+  const f = await family({ protectOptions: { public: [/^\/manifest\.webmanifest$/g, /^\/icon/y] } });
+  try {
+    const b = browser();
+    for (let i = 0; i < 3; i++) {
+      assert.equal((await b.request(`${f.origin('recipes')}/manifest.webmanifest`)).status, 200, `manifest, time ${i + 1}`);
+      assert.equal((await b.request(`${f.origin('recipes')}/icon.png`, { navigate: false, dest: 'image' })).status, 200, `icon, time ${i + 1}`);
+    }
+  } finally { await f.stop(); }
+});
+
 test('public paths reach the handler with no login, and with HSTS', async () => {
   const f = await family({ protectOptions: { public: [/^\/manifest\.webmanifest$/] } });
   try {
@@ -52,7 +63,8 @@ test('a path whose parsed and raw forms could differ gets a 400, public or not',
   const f = await family({ protectOptions: { public: [/^\/public\//] } });
   try {
     const port = f.appServers.recipes.port;
-    for (const p of ['/public/../admin', '/public/%2e%2e/admin', '/public/.%2E/admin', '/public/x/..', '/public/./x', '//public/x', '/public\\..\\admin', '/public/%5c..%5cadmin', '//[/admin']) {
+    for (const p of ['/public/../admin', '/public/%2e%2e/admin', '/public/.%2E/admin', '/public/x/..', '/public/./x', '//public/x', '/public\\..\\admin', '/public/%5c..%5cadmin', '//[/admin',
+      '/public/..%2fadmin', '/public/%2e%2e%2fadmin', '/public/..%5cadmin', '/public/x%00.js', '/public/..%2fadmin%', '/public/x#/../admin']) {
       const r = await local(port, p, { headers: TUNNEL });
       assert.equal(r.status, 400, p);
       assert.equal(r.text, 'This address is not valid.');
@@ -60,6 +72,8 @@ test('a path whose parsed and raw forms could differ gets a 400, public or not',
     }
     assert.equal((await local(port, '/public/x', { headers: TUNNEL })).status, 200);
     assert.equal((await local(port, '/public/..x', { headers: TUNNEL })).status, 200, 'dots inside a name are fine');
+    assert.equal((await local(port, '/public/a%2fb', { headers: TUNNEL })).status, 200, 'an encoded slash between names is fine');
+    assert.equal((await local(port, '/public/100%', { headers: TUNNEL })).status, 200, 'a stray % is for the handler to judge');
   } finally { await f.stop(); }
 });
 
@@ -86,6 +100,9 @@ test('a web page on the machine cannot use its door', async () => {
     assert.equal((await local(port, '/state.js', { headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-dest': 'script' } })).status, 403);
     assert.equal((await local(port, '/save', { method: 'POST', headers: { origin: 'https://evil.example', 'content-type': 'application/x-www-form-urlencoded' }, body: 'a=1' })).status, 403);
     assert.equal((await local(port, '/save', { method: 'POST', headers: { origin: 'http://localhost:3100' }, body: 'a=1' })).status, 200, 'a program on the machine that sends an Origin');
+    const form = { origin: 'http://localhost:5173', 'sec-fetch-site': 'same-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'content-type': 'application/x-www-form-urlencoded' };
+    assert.equal((await local(port, '/save', { method: 'POST', headers: form, body: 'a=1' })).status, 403, 'a form on a page served by another port of localhost');
+    assert.equal((await local(port, '/save', { method: 'POST', headers: { ...form, origin: `http://localhost:${port}`, 'sec-fetch-site': 'same-origin' }, body: 'a=1' })).status, 200, "the app's own page on the machine");
     assert.equal((await local(port, '/state.js', { headers: { 'sec-fetch-site': 'same-site', 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'script' } })).status, 403, 'a page on another port of localhost reading a script');
     assert.equal((await local(port, '/data', { headers: { origin: 'http://localhost:3100', 'sec-fetch-site': 'same-site', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' } })).status, 403, 'or fetching');
     assert.equal((await local(port, '/x', { headers: { host: 'evil.example' } })).status, 303, 'DNS rebinding is not the machine');
@@ -183,6 +200,14 @@ test('a handler that throws or rejects gets a 500 of its own and a log line, pub
 test('an answer to someone signed in is private, no-store, unless the handler says otherwise', async () => {
   const handler = (req, res) => {
     if (req.url === '/logo.png') res.setHeader('cache-control', 'public, max-age=60');
+    if (req.url === '/head.png') { res.writeHead(200, { 'Cache-Control': 'public, max-age=30' }); return res.end('x'); }
+    if (req.url === '/late.png') {
+      // the header set after a first write of the head's other fields still wins over the guard's
+      res.statusCode = 200;
+      res.setHeader('content-type', 'image/png');
+      setImmediate(() => { res.setHeader('cache-control', 'public, max-age=90'); res.end('x'); });
+      return undefined;
+    }
     res.end('x');
   };
   const f = await family({ handler, protectOptions: { public: [/^\/manifest/] } });
@@ -192,7 +217,10 @@ test('an answer to someone signed in is private, no-store, unless the handler sa
     await b.open(`${f.origin('recipes')}/`);
     assert.equal((await b.request(`${f.origin('recipes')}/data`, { navigate: false, site: 'same-origin' })).headers.get('cache-control'), 'private, no-store');
     assert.equal((await b.request(`${f.origin('diet')}/`)).headers.get('cache-control'), 'private, no-store', 'the hub app too');
-    assert.equal((await b.request(`${f.origin('recipes')}/logo.png`, { navigate: false, site: 'same-origin', dest: 'image' })).headers.get('cache-control'), 'public, max-age=60');
+    const image = (p) => b.request(`${f.origin('recipes')}${p}`, { navigate: false, site: 'same-origin', dest: 'image' });
+    assert.equal((await image('/logo.png')).headers.get('cache-control'), 'public, max-age=60');
+    assert.equal((await image('/head.png')).headers.get('cache-control'), 'public, max-age=30', 'given to writeHead, in any case');
+    assert.equal((await image('/late.png')).headers.get('cache-control'), 'public, max-age=90', 'set later, before the answer starts');
     assert.equal((await b.request(`${f.origin('recipes')}/manifest`)).headers.get('cache-control'), null, 'a public path is the handler\'s business');
   } finally { await f.stop(); }
 });

@@ -4,6 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const path = require('node:path');
 const { tempDir, clock } = require('./helpers');
 const A = require('../src/accounts');
@@ -234,4 +235,18 @@ test('brute force: unlock lifts a lock at once, also for a hub that is running (
   assert.ok(hub.lockedUntil('198.51.100.1'), 'the other lock stays');
   assert.equal(cli.unlock(), 1);
   assert.equal(hub.lockedUntil('198.51.100.1'), 0);
+});
+
+test('brute force: an unlock holds against a hub that had an attempt in flight (it counts on the file as it is now)', () => {
+  const file = path.join(tempDir(), 'accounts.locks.json');
+  const hub = A.lockStore(file, { log: () => {} });
+  for (let i = 0; i < 5; i++) { const t = hub.begin({ ip: '203.0.113.7', user: `guess${i}` }); hub.failed(t); t.release(); }
+  const inFlight = hub.begin({ ip: '198.51.100.1', user: 'ana' }); // before the unlock; its scrypt is running
+  assert.equal(A.lockStore(file, { log: () => {} }).unlock(), 1, 'the CLI, another process');
+  hub.failed(inFlight);
+  inFlight.release();
+  assert.equal(hub.lockedUntil('203.0.113.7'), 0, 'the lock lifted by the CLI stays lifted');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(saved.ip.map(([k]) => k), ['198.51.100.1'], 'only the error that came after');
+  assert.equal(saved.everyone.length, 1);
 });

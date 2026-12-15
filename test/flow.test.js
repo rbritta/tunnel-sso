@@ -599,3 +599,125 @@ test('close() ends a call to the hub in progress', async () => {
     assert.ok(performance.now() - started < 2000, `${Math.round(performance.now() - started)} ms`);
   } finally { await f.stop(); }
 });
+
+test('a second sign-in in the same browser (a tab left at the form) takes over the first: one sign-out ends every app', async () => {
+  const now = clock();
+  const f = await family({ options: { now } });
+  try {
+    const b = browser();
+    await b.signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
+    await b.open(`${f.origin('recipes')}/`);
+    assert.equal((await b.signIn(f.origin('diet'), 'ana', PASSWORDS.ana)).status, 200);
+    assert.equal(f.hub.accounts.sessions().filter((s) => s.user === 'ana').length, 1, 'one root for one browser');
+    now.advance(61000);
+    assert.equal((await b.request(`${f.origin('recipes')}/`)).status, 200, "the app's session moved to the new root");
+    await b.request(`${f.origin('diet')}/signout`, { method: 'POST', site: 'same-origin', headers: { origin: f.origin('diet') } });
+    now.advance(61000);
+    assert.equal((await b.request(`${f.origin('recipes')}/`)).status, 303, 'one sign-out ends it');
+  } finally { await f.stop(); }
+});
+
+test('sign-out with the hub down says so and keeps the person signed in', async () => {
+  const f = await family();
+  try {
+    const b = browser();
+    await b.signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
+    await b.open(`${f.origin('recipes')}/`);
+    await f.hubServer.close();
+    const signout = (form) => b.request(`${f.origin('recipes')}/signout`, {
+      method: 'POST', site: 'same-origin', navigate: form, headers: { origin: f.origin('recipes'), ...(form ? { 'content-type': 'application/x-www-form-urlencoded' } : {}) }, body: '',
+    });
+    const page = await signout(true);
+    assert.equal(page.status, 503);
+    assert.match(page.text, /You are still signed in/);
+    const call = await signout(false);
+    assert.equal(call.status, 503);
+    assert.match(JSON.parse(call.text).error, /You are still signed in/);
+    assert.ok(b.cookie(f.origin('recipes'), '__Host-recipes-family'), 'the cookie stays');
+    assert.equal((await b.request(`${f.origin('recipes')}/`)).status, 200, 'and the app goes on with its earlier answer');
+  } finally { await f.stop(); }
+});
+
+test('the code exchange is sent once: an answer lost on the way is a page to try again; a refused connection is tried again', async () => {
+  const now = clock();
+  let mode = 'lose';
+  let calls = 0;
+  const failure = (code) => new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) });
+  const flaky = async (url, options) => {
+    if (!String(url).endsWith('/sso/token')) return fetch(url, options);
+    calls++;
+    if (mode === 'refuse' && calls === 1) throw failure('ECONNREFUSED');
+    const r = await fetch(url, options);
+    if (mode === 'lose') { await r.body?.cancel(); throw failure('ECONNRESET'); }
+    return r;
+  };
+  const f = await family({ options: { now, fetch: flaky } });
+  try {
+    const b = browser();
+    await b.signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
+    const lost = await b.open(`${f.origin('recipes')}/`);
+    assert.equal(lost.status, 503, 'the sign-in service did not answer: try again');
+    assert.equal(calls, 1, 'not again: the hub used the code up');
+
+    now.advance(11000);
+    mode = 'refuse';
+    calls = 0;
+    const c = browser({ ip: '198.51.100.4' });
+    await c.signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
+    const page = await c.open(`${f.origin('recipes')}/`);
+    assert.equal(page.status, 200);
+    assert.equal(calls, 2, 'nothing reached the hub the first time');
+  } finally { await f.stop(); }
+});
+
+test('sign-ins in progress: at most 10 kept per browser, and a ceiling for the whole table', async () => {
+  const f = await family();
+  try {
+    const b = browser();
+    for (let i = 0; i < 12; i++) assert.equal((await b.request(`${f.origin('recipes')}/signin?next=%2F${i}`)).status, 303);
+    const count = () => {
+      const db = new DatabaseSync(path.join(f.dir, 'apps', 'recipes', 'client.db'));
+      try { return db.prepare('SELECT count(*) AS n FROM pending').get().n; } finally { db.close(); }
+    };
+    assert.equal(count(), 10);
+    const db = new DatabaseSync(path.join(f.dir, 'apps', 'recipes', 'client.db'));
+    try {
+      const insert = db.prepare('INSERT INTO pending (hash, state, verifier, next, expires) VALUES (?, ?, ?, ?, ?)');
+      db.exec('BEGIN');
+      for (let i = 0; i < 2100; i++) insert.run(newToken(), newToken(), newToken(), '/', Date.now() + 60000);
+      db.exec('COMMIT');
+    } finally { db.close(); }
+    assert.equal((await browser().request(`${f.origin('recipes')}/signin`)).status, 303);
+    assert.equal(count(), 2000, 'the ones closest to expiring went');
+  } finally { await f.stop(); }
+});
+
+test('more sign-ins at once than scrypt can take: a 503 with Retry-After, at once', async () => {
+  const { verifyPassword } = require('../src/accounts');
+  const f = await family();
+  try {
+    const stored = accountStore(f.dir).passwordOf('ana');
+    const line = Array.from({ length: 24 }, () => verifyPassword('not it', stored).catch(() => {}));
+    const r = await browser({ ip: '198.51.100.9' }).signIn(f.origin('diet'), 'bob', PASSWORDS.bob);
+    assert.equal(r.status, 503);
+    assert.equal(r.headers.get('retry-after'), '10');
+    await Promise.all(line);
+    assert.equal((await browser({ ip: '198.51.100.9' }).signIn(f.origin('diet'), 'bob', PASSWORDS.bob)).status, 200, 'then it goes through');
+  } finally { await f.stop(); }
+});
+
+for (const [what, end] of [['a revoke', (f) => f.hub.accounts.revoke('ana')], ['a new password', (f) => f.hub.accounts.setPassword('ana', 'a brand new passphrase')]]) {
+  test(`brute force at the hub: ${what} ends the trust in the browsers signed in before`, async () => {
+    const f = await family({ options: { wait: async () => {} } });
+    try {
+      const phone = browser({ ip: '203.0.113.7' });
+      await phone.signIn(f.origin('diet'), 'ana', PASSWORDS.ana);
+      phone.jar.get(f.origin('diet')).delete('__Host-family-hub');
+      const visitor = browser({ ip: '203.0.113.7' });
+      for (let i = 0; i < 5; i++) await visitor.signIn(f.origin('diet'), 'ana', `wrong ${i}`);
+      await end(f);
+      const password = what === 'a new password' ? 'a brand new passphrase' : PASSWORDS.ana;
+      assert.equal((await phone.signIn(f.origin('diet'), 'ana', password)).status, 429, 'the phone is a stranger now');
+    } finally { await f.stop(); }
+  });
+}

@@ -1,7 +1,7 @@
 'use strict';
 // `protect`: the order every request goes through, the same for the hub and an app. Section 6 of docs/spec.md.
 
-const { isLocal, isLocalFromElsewhere, isCleanTarget, isPage, isReadFromOtherOrigin, isWriteAllowed, safeNext } = require('./request');
+const { isLocal, isLocalFromElsewhere, isLocalWriteFromElsewhere, isCleanTarget, isPage, isReadFromOtherOrigin, isWriteAllowed, safeNext } = require('./request');
 const { runAs } = require('./context');
 const { STRINGS } = require('./pages');
 const { sendText, sendJson, redirect } = require('./util');
@@ -30,12 +30,28 @@ function signedOut(req, res, url) {
  * renamed cookie moves), `origins` (where writes may come from), `track` (the access log), `strings` and `log`; an
  * app also has `allowed(user)`, `notAllowed` and `unavailable` (the answer when the hub cannot check the session).
  */
+/**
+ * `Cache-Control: private, no-store` unless the handler sets its own, decided when the headers go out: a static
+ * server that writes its header only when none is there (Express's) still gets to say how long a photo keeps.
+ */
+function privateByDefault(res) {
+  const writeHead = res.writeHead;
+  res.writeHead = function writeHeadPrivate(...args) {
+    const passed = args.slice(1).find((a) => a && typeof a === 'object');
+    const names = !passed ? [] : Array.isArray(passed) ? passed.filter((_, i) => i % 2 === 0) : Object.keys(passed);
+    if (!res.hasHeader('cache-control') && !names.some((n) => String(n).toLowerCase() === 'cache-control')) res.setHeader('cache-control', 'private, no-store');
+    return writeHead.apply(this, args);
+  };
+}
+
 function makeProtect(side, handler, { public: publicPaths = [], onlyHost = null, local: localDoor = true } = {}) {
   if (typeof handler !== 'function') throw new TypeError('protect(handler): the handler must be a function (req, res)');
   if (!Array.isArray(publicPaths) || publicPaths.some((r) => !(r instanceof RegExp))) throw new TypeError('protect: public must be an array of RegExp');
   if (onlyHost !== null && typeof onlyHost !== 'function') throw new TypeError('protect: onlyHost must be a function (req) => boolean');
   if (typeof localDoor !== 'boolean') throw new TypeError('protect: local must be true or false');
   const strings = side.strings || STRINGS;
+  // a /g or /y RegExp keeps lastIndex between calls, and would make a public path public every other request
+  const publicRes = publicPaths.map((r) => (r.global || r.sticky ? new RegExp(r.source, r.flags.replace(/[gy]/g, '')) : r));
 
   function failed(res, err, where) {
     side.log(`error in ${where}: ${err && (err.stack || err.message)}`);
@@ -66,7 +82,7 @@ function makeProtect(side, handler, { public: publicPaths = [], onlyHost = null,
       req.resume();
       return sendText(res, 400, strings.badPath);
     }
-    if (publicPaths.some((r) => r.test(url.pathname))) {
+    if (publicRes.some((r) => r.test(url.pathname))) {
       req.account = localDoor && machine && !isLocalFromElsewhere(req) ? { user: null, local: true } : { user: null };
       return call(req, res);
     }
@@ -94,6 +110,7 @@ function makeProtect(side, handler, { public: publicPaths = [], onlyHost = null,
       if (local) {
         if (isLocalFromElsewhere(req)) return refuse(req, res, 'a web page talking to the machine');
         if (isReadFromOtherOrigin(req)) return refuse(req, res, 'a read from another origin');
+        if (isLocalWriteFromElsewhere(req)) return refuse(req, res, 'a write from another page on the machine');
         req.account = { user, local: true };
         if (!found) return call(req, res);
         return run();
@@ -104,10 +121,10 @@ function makeProtect(side, handler, { public: publicPaths = [], onlyHost = null,
       if (side.allowed && !side.allowed(user)) return side.notAllowed(req, res, user);
       req.account = { user };
       // an answer with someone's data must not be kept by a shared cache (the edge's); the handler may say otherwise
-      if (!machine) res.setHeader('cache-control', 'private, no-store');
+      if (!machine) privateByDefault(res);
       return run();
     })().catch((err) => failed(res, err, 'the sign-in'));
   };
 }
 
-module.exports = { HSTS, RESERVED, makeProtect, signedOut, isFormNavigation };
+module.exports = { HSTS, RESERVED, makeProtect };

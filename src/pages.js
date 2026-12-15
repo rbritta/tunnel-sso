@@ -2,7 +2,8 @@
 // The pages a person may see: the sign-in form at the hub, and the short notices of the hub and the apps. Plain HTML,
 // no script. Every word comes from `strings`, so an installation can speak its family's language.
 
-const { escapeHtml: esc } = require('./util');
+const { escapeHtml: esc, closest } = require('./util');
+const { ConfigError } = require('./config');
 
 const STRINGS = {
   lang: 'en',
@@ -21,6 +22,7 @@ const STRINGS = {
   unavailableTitle: 'Sign-in unavailable',
   tryAgain: 'Try again',
   signinFailed: 'The sign-in failed. Try again.',
+  signoutFailed: 'You are still signed in: the sign-in service did not answer. Try again in a moment.',
   failed: 'Something went wrong. Try again.',
   badPath: 'This address is not valid.',
 };
@@ -34,6 +36,25 @@ const COLORS = {
   accent: '#4189d0',
   error: '#d1495b',
 };
+
+/**
+ * A color goes into the pages' `<style>` as it is, so only the shapes of a CSS color pass: `#rgb` to `#rrggbbaa`, a
+ * name, or a function such as `rgb(…)`, `hsl(…)`, `oklch(…)` with numbers, units, commas and slashes inside.
+ */
+const COLOR = /^(?:#[0-9a-f]{3,8}|[a-z]{3,24}|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([0-9a-z.,%/\s+-]{1,80}\))$/i;
+
+function checkColors(colors) {
+  if (colors === undefined || colors === null) return {};
+  if (typeof colors !== 'object' || Array.isArray(colors)) throw new ConfigError('colors takes an object, like { accent: "#2e7d32" }');
+  for (const [k, v] of Object.entries(colors)) {
+    if (!Object.hasOwn(COLORS, k)) {
+      const near = closest(k, Object.keys(COLORS));
+      throw new ConfigError(`colors.${k} is not a color of the pages${near ? ` (did you mean "${near}"?)` : ''}; they are ${Object.keys(COLORS).join(', ')}`);
+    }
+    if (typeof v !== 'string' || !COLOR.test(v)) throw new ConfigError(`colors.${k}: ${JSON.stringify(v)} is not a CSS color (#2e7d32, a name, rgb(...), hsl(...), oklch(...))`);
+  }
+  return colors;
+}
 
 const SECURITY_HEADERS = {
   'x-frame-options': 'DENY',
@@ -94,4 +115,4 @@ function noticePage({ title, text, link = null, linkText = '', icon = null, stri
 </main></body></html>`;
 }
 
-module.exports = { STRINGS, COLORS, SECURITY_HEADERS, fill, pageCsp, signinPage, noticePage };
+module.exports = { STRINGS, COLORS, SECURITY_HEADERS, checkColors, fill, pageCsp, signinPage, noticePage };

@@ -66,6 +66,8 @@ test('the write origin: methods, Origin values and Sec-Fetch-Site', () => {
 test('the safe return path', () => {
   const reserved = ['/signin', '/signout', '/sso/'];
   assert.equal(r.safeNext('/menu?week=2#x', reserved), '/menu?week=2#x');
+  assert.equal(r.safeNext('/menu#/../../admin', reserved), '/menu#/../../admin', 'the fragment never reaches a server');
+  assert.equal(r.safeNext('/a/%2e%2e/admin', reserved), '/', 'dots the server decodes');
   assert.equal(r.safeNext('//evil.example', reserved), '/');
   assert.equal(r.safeNext('/\\evil.example', reserved), '/');
   assert.equal(r.safeNext('https://evil.example/', reserved), '/');

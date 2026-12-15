@@ -67,6 +67,14 @@ test('sessions, revoke, accounts --remove, app remove', async () => {
   assert.match(s.out, /ana\s+iPhone\s+203\.0\.113\.7/);
   assert.match((await run(['revoke', dir, 'ana'])).out, /2 session\(s\) ended for ana/);
   assert.match((await run(['sessions', dir])).out, /nobody is signed in/);
+  const stranger = await run(['revoke', dir, 'anna']);
+  assert.equal(stranger.code, 1, 'revoking someone who is not there is not a success');
+  assert.match(stranger.err, /"anna" is not an account here \(did you mean "ana"\?\)/);
+  for (const command of ['sessions', 'revoke']) {
+    const wrong = await run([command, path.join(dir, 'famliy')]);
+    assert.equal(wrong.code, 1, `${command} in a folder with no installation`);
+    assert.match(wrong.err, /does not exist: run "tunnel-sso init" first/);
+  }
   const typo = await run(['accounts', dir, '--remove', 'anna']);
   assert.equal(typo.code, 1, 'removing someone who is not there is not a success');
   assert.match(typo.err, /"anna" is not an account here \(did you mean "ana"\?\)/);
@@ -81,11 +89,20 @@ test('sessions, revoke, accounts --remove, app remove', async () => {
   let held;
   try { held = await run(['app', 'remove', dir, 'recipes']); } finally { fs.rmSync = real; }
   assert.equal(held.code, 0);
-  assert.match(held.out, /could not be deleted \(EPERM\)/);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'tunnel-sso.json'), 'utf8')).apps.recipes, undefined);
+  assert.match(held.out, /could not be deleted \(EPERM\), so recipes stays in the configuration/);
+  assert.ok(JSON.parse(fs.readFileSync(path.join(dir, 'tunnel-sso.json'), 'utf8')).apps.recipes, 'listed until its folder goes');
   assert.equal((await run(['app', 'remove', dir, 'recipes'])).code, 0, 'again: the folder goes');
   assert.equal(fs.existsSync(path.join(dir, 'apps', 'recipes')), false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'tunnel-sso.json'), 'utf8')).apps.recipes, undefined);
   assert.equal((await run(['app', 'remove', dir, 'recipes'])).code, 1, 'and then there is nothing to remove');
+
+  // a secret left behind by an app of the same id is never reused
+  const secret = path.join(dir, 'apps', 'photos', 'secret');
+  fs.mkdirSync(path.dirname(secret), { recursive: true });
+  fs.writeFileSync(secret, 'a'.repeat(43));
+  const again = await run(['app', 'add', dir, 'photos', 'https://photos.example.com']);
+  assert.match(again.out, /the secret an earlier app left there was replaced/);
+  assert.notEqual(fs.readFileSync(secret, 'utf8').trim(), 'a'.repeat(43));
 });
 
 test('http:// origins only with --insecure, and only on loopback or *.localhost names', async () => {
@@ -113,7 +130,10 @@ test('unlock lifts the lock of one address, or of all', async () => {
   assert.match((await run(['unlock', dir, '203.0.113.7'])).out, /^lifted the lock on 203\.0\.113\.7/);
   assert.equal(locks.lockedUntil('203.0.113.7'), 0);
   assert.match((await run(['unlock', dir, '2001:db8:1:2::99'])).out, /on 2001:db8:1:2::\/64/, 'an IPv6 address unlocks its /64');
-  assert.match((await run(['unlock', dir])).out, /^0 lock\(s\) lifted/);
+  const saved = () => JSON.parse(fs.readFileSync(path.join(dir, 'accounts.locks.json'), 'utf8'));
+  assert.ok(saved().user.length && saved().everyone.length, 'the users and the hour still count');
+  assert.match((await run(['unlock', dir])).out, /^0 lock\(s\) lifted, and every counter cleared/);
+  assert.deepEqual([saved().ip, saved().user, saved().device, saved().everyone], [[], [], [], []]);
 });
 
 test('usage: the last visit table, the visit list, writes and JSON', async () => {
@@ -183,7 +203,8 @@ test('doctor: the config, the secrets, the hub and each app asking for sign-in, 
     appServer.set(app.protect(whoami));
     const yml = path.join(dir, 'config.yml');
     fs.writeFileSync(yml, `tunnel: x\ningress:\n  - hostname: diet.example.com\n    service: ${hubServer.origin}\n  - hostname: recipes.example.com\n    service: http://192.168.0.10:3101\n  - service: http_status:404\n`);
-    const r = await run(['doctor', dir, '--cloudflared', yml]);
+    const doctor = (argv, addresses = []) => run(['doctor', dir, ...argv], { addresses });
+    const r = await doctor(['--cloudflared', yml]);
     assert.equal(r.code, 1);
     assert.match(r.out, /^ok {3}tunnel-sso\.json is valid \(1 app\(s\)\)/m);
     assert.match(r.out, /^ok {3}the hub answers at/m);
@@ -191,21 +212,35 @@ test('doctor: the config, the secrets, the hub and each app asking for sign-in, 
     assert.match(r.out, /^FIX {2}recipes: recipes\.example\.com -> http:\/\/192\.168\.0\.10:3101 \(should be http:\/\/ on loopback\)/m);
 
     fs.writeFileSync(yml, `ingress:\n  - hostname: diet.example.com\n    service: ${hubServer.origin}\n  - hostname: "recipes.example.com"\n    service: ${appServer.origin}\n`);
-    const fixed = await run(['doctor', dir, '--cloudflared', yml]);
+    const fixed = await doctor(['--cloudflared', yml]);
     assert.equal(fixed.code, 0, fixed.out);
     assert.match(fixed.out, /^ok {3}recipes asks for sign-in and sends it to the hub/m);
-    assert.match((await run(['doctor', dir])).out, /^skip {2}the apps: give --cloudflared/m);
+    assert.match(fixed.out, new RegExp(`^ok {3}port ${new URL(appServer.origin).port} answers on loopback only`, 'm'));
+    assert.match((await doctor([])).out, /^skip {2}the apps: give --cloudflared/m);
+    if (process.platform === 'win32') assert.match(fixed.out, /^skip {2}who may read the secrets/m);
+    else assert.match(fixed.out, /^ok {3}the secret of recipes has mode 600/m);
+
+    // a port the network reaches: here loopback stands in for a network address, so the test stays on the machine
+    const exposed = await doctor(['--cloudflared', yml], ['127.0.0.1']);
+    assert.equal(exposed.code, 1);
+    assert.match(exposed.out, new RegExp(`^FIX {2}port ${new URL(appServer.origin).port} answers on 127\\.0\\.0\\.1: listen on 127\\.0\\.0\\.1 only`, 'm'));
 
     appServer.set(whoami); // the app forgot protect()
-    const open = await run(['doctor', dir, '--cloudflared', yml]);
+    const open = await doctor(['--cloudflared', yml]);
     assert.equal(open.code, 1);
     assert.match(open.out, /^FIX {2}recipes: recipes\.example\.com\/tunnel-sso-doctor answers 200 through the tunnel, not a redirect to \/signin: is its handler wrapped in app\.protect\(\)\?/m);
 
     hubServer.set((req, res) => { res.statusCode = 200; res.end('ok'); }); // something else on the hub's port
-    assert.match((await run(['doctor', dir])).out, /^FIX {2}something answers at .*\/signin with 200, not the hub's sign-in page/m);
+    assert.match((await doctor([])).out, /^FIX {2}something answers at .*\/signin with 200, not the hub's sign-in page/m);
 
     fs.rmSync(path.join(dir, 'apps', 'recipes', 'secret'));
-    assert.match((await run(['doctor', dir])).out, /^FIX {2}the secret of recipes is missing/m);
+    assert.match((await doctor([])).out, /^FIX {2}the secret of recipes is missing/m);
+
+    await hubServer.close(); // the hub is down: its port is not "loopback only", there is nothing there
+    const down = await doctor([]);
+    assert.match(down.out, /^FIX {2}the hub does not answer at/m);
+    assert.match(down.out, /^skip {2}port \d+: nothing answers there on loopback/m);
+    assert.doesNotMatch(down.out, /answers on loopback only/);
   } finally {
     if (app) app.close();
     if (hub) hub.close();

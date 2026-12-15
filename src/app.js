@@ -6,7 +6,7 @@ const path = require('node:path');
 const timers = require('node:timers/promises');
 const { DatabaseSync } = require('node:sqlite');
 const { loadConfig, allowedAt, originsOf, appCookieName, ConfigError } = require('./config');
-const { STRINGS, SECURITY_HEADERS, fill, noticePage } = require('./pages');
+const { STRINGS, SECURITY_HEADERS, checkColors, fill, noticePage } = require('./pages');
 const { isPage, safeNext, readCookie, cookie } = require('./request');
 const { makeProtect, RESERVED } = require('./guard');
 const { readSecret, previousSince } = require('./hub');
@@ -14,6 +14,8 @@ const { loggerFor } = require('./usage');
 const { isToken, newToken, sha256, challengeOf, sendJson, redirect, closest, privateFile } = require('./util');
 
 const PENDING_LIFETIME = 15 * 60000;
+const PENDING_PER_BROWSER = 10; // sign-ins in progress one browser keeps (one per tab)
+const PENDING_MAX = 2000;       // and the whole table: anyone can start a sign-in, so it has a ceiling
 const CHECK_CACHE_MS = 60000;
 const GRACE_MS = 15 * 60000;
 const CACHE_MAX = 500;
@@ -38,6 +40,8 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
     const near = closest(String(id), Object.keys(config.apps));
     throw new ConfigError(`app "${id}" is not in the installation "${config.name}"${near ? ` (did you mean "${near}"?)` : ''}; add it with "tunnel-sso app add"`);
   }
+  if (!readSecret(dir, id)) throw new ConfigError(`the secret of app "${id}" is missing or malformed: ${path.join(dir, 'apps', id, 'secret')}`);
+  checkColors(colors);
   const strings = { ...STRINGS, ...words };
   const say = (line) => log(`tunnel-sso ${config.name}/${id}: ${line}`);
   const origin = config.apps[id].origin;
@@ -64,7 +68,8 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
     db.exec(`PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS pending (hash TEXT NOT NULL, state TEXT NOT NULL, verifier TEXT NOT NULL, next TEXT NOT NULL,
-        expires INTEGER NOT NULL, PRIMARY KEY (hash, state));`);
+        expires INTEGER NOT NULL, PRIMARY KEY (hash, state));
+      CREATE INDEX IF NOT EXISTS pending_expires ON pending (expires);`);
     return db;
   }
 
@@ -78,9 +83,11 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
 
   /**
    * A call to the hub over loopback. Network errors and 5xx are retried for up to 10 s, or tried `once` (when an
-   * earlier answer can stand in); a 4xx is final and carries the hub's reason.
+   * earlier answer can stand in); a 4xx is final and carries the hub's reason. The code exchange is used up by the
+   * hub's first answer, so it is tried again only when the connection was refused (nothing reached the hub).
    */
   async function call(route, body, { once = false } = {}) {
+    const repeatable = route !== 'token';
     const secret = readSecret(dir, id);
     if (!secret) throw new ConfigError(`the secret of app "${id}" is missing: ${path.join(dir, 'apps', id, 'secret')}`);
     const deadline = performance.now() + CALL_BUDGET_MS;
@@ -99,7 +106,8 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
           signal: AbortSignal.any([stop.signal, AbortSignal.timeout(Math.min(once ? QUICK_TIMEOUT_MS : CALL_TIMEOUT_MS, left))]),
           redirect: 'error',
         });
-      } catch {
+      } catch (err) {
+        if (!repeatable && !(err && err.cause && err.cause.code === 'ECONNREFUSED')) break;
         continue;
       }
       if (r.ok) { downUntil = 0; return r.json(); }
@@ -109,6 +117,7 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
         throw Object.assign(new Error(`the hub refused /sso/${route} (${r.status})${why ? `: ${why}` : ''}`), { status: r.status });
       }
       await r.body?.cancel();
+      if (!repeatable) break;
     }
     downUntil = now() + HUB_DOWN_MS;
     throw hubDown();
@@ -186,8 +195,13 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
     const state = newToken();
     const next = safeNext(url.searchParams.get('next'), RESERVED);
     const d = database();
+    const hash = sha256(token);
     d.prepare('DELETE FROM pending WHERE expires <= ?').run(t);
-    d.prepare('INSERT INTO pending (hash, state, verifier, next, expires) VALUES (?, ?, ?, ?, ?)').run(sha256(token), state, verifier, next, t + PENDING_LIFETIME);
+    d.prepare('DELETE FROM pending WHERE hash = ? AND rowid NOT IN (SELECT rowid FROM pending WHERE hash = ? ORDER BY expires DESC LIMIT ?)')
+      .run(hash, hash, PENDING_PER_BROWSER - 1);
+    const kept = d.prepare('SELECT count(*) AS n FROM pending').get().n;
+    if (kept >= PENDING_MAX) d.prepare('DELETE FROM pending WHERE rowid IN (SELECT rowid FROM pending ORDER BY expires LIMIT ?)').run(kept - PENDING_MAX + 1);
+    d.prepare('INSERT INTO pending (hash, state, verifier, next, expires) VALUES (?, ?, ?, ?, ?)').run(hash, state, verifier, next, t + PENDING_LIFETIME);
     const authorize = new URL('/sso/authorize', config.hub.origin);
     for (const [k, v] of Object.entries({ client_id: id, redirect_uri: back, code_challenge: challengeOf(verifier), code_challenge_method: 'S256', state })) {
       authorize.searchParams.set(k, v);
@@ -249,15 +263,24 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
     if (req.method !== 'POST') return sendJson(res, 405, { error: 'POST only' }, { allow: 'POST' });
     const h = req.headers;
     if (h['sec-fetch-site'] === 'cross-site' || (h.origin !== undefined && h.origin !== origin)) return sendJson(res, 403, { error: strings.otherSite });
+    const form = h['sec-fetch-mode'] === 'navigate' || h['sec-fetch-dest'] === 'document'
+      || /^(application\/x-www-form-urlencoded|multipart\/form-data)\b/i.test(String(h['content-type'] || ''));
     for (const c of candidates) {
       const token = readCookie(req, c.name);
       if (!isToken(token)) continue;
-      checked.delete(sha256(token));
-      try { await call('signout', { token }); } catch (err) { say(`sign-out did not reach the hub: ${err.message}`); }
+      try {
+        await call('signout', { token });
+        checked.delete(sha256(token));
+      } catch (err) {
+        if (err.code !== 'TUNNEL_SSO_HUB_DOWN') { checked.delete(sha256(token)); say(`sign-out: ${err.message}`); continue; }
+        // the session lives at the hub: saying "signed out" here while it stays open there would be a lie, and the
+        // earlier answer stands, so the person goes on using the app until the hub is back
+        say(`sign-out did not reach the hub: ${err.message}`);
+        if (!form) return sendJson(res, 503, { error: strings.signoutFailed });
+        return page(res, 503, noticePage({ title: strings.unavailableTitle, text: strings.signoutFailed, strings, colors }));
+      }
     }
     const cookies = candidates.map((c) => cookie(c.name, '', 0, { domain: c.domain }));
-    const form = h['sec-fetch-mode'] === 'navigate' || h['sec-fetch-dest'] === 'document'
-      || /^(application\/x-www-form-urlencoded|multipart\/form-data)\b/i.test(String(h['content-type'] || ''));
     if (form) return redirect(res, '/', cookies);
     return sendJson(res, 200, { ok: true }, { 'set-cookie': cookies });
   }
@@ -282,7 +305,12 @@ function app({ dir, id, config: overrides, insecureOrigins, strings: words, colo
     routes, session, track, strings, log: say,
     origins: originsOf(config),
     allowed: (user) => allowedAt(config, id, user),
-    notAllowed: (req, res, user) => { req.resume(); return page(res, 403, noticePage({ title, text: fill(strings.notAllowed, { user, app: title }), strings, colors })); },
+    notAllowed: (req, res, user) => {
+      req.resume();
+      say(config.accounts.includes(user) ? `${user} cannot open ${id}: not in its accounts`
+        : `${user} cannot open ${id}: the account is not in this process's configuration (added after it started? restart it)`);
+      return page(res, 403, noticePage({ title, text: fill(strings.notAllowed, { user, app: title }), strings, colors }));
+    },
     unavailable: (req, res, url) => { req.resume(); return isPage(req) ? unavailable(res, safeNext(url.pathname + url.search, RESERVED)) : sendJson(res, 503, { error: 'the sign-in service did not answer' }); },
   };
 

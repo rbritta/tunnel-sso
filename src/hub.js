@@ -7,8 +7,9 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { loadConfig, allowedAt, originsOf } = require('./config');
 const crypto = require('node:crypto');
+const timers = require('node:timers/promises');
 const { accountStore, lockStore, verifyPassword, prepareDecoy, isOutdated, ROOT_LIFETIME } = require('./accounts');
-const { STRINGS, SECURITY_HEADERS, fill, pageCsp, signinPage, noticePage } = require('./pages');
+const { STRINGS, SECURITY_HEADERS, checkColors, fill, pageCsp, signinPage, noticePage } = require('./pages');
 const { isLocal, isPage, clientIp, addressKey, deviceOf, safeNext, readCookie, cookie } = require('./request');
 const { makeProtect } = require('./guard');
 const { loggerFor } = require('./usage');
@@ -61,7 +62,7 @@ function readSecret(dir, appId) {
   }
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms, signal) => timers.setTimeout(ms, undefined, { signal });
 
 /**
  * The hub of an installation. Options: `dir` (the installation), `config` (overrides of tunnel-sso.json),
@@ -70,6 +71,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function hub({ dir, config: overrides, insecureOrigins, strings: words, colors = {}, now = Date.now, log = (line) => console.error(line), wait = sleep } = {}) {
   if (!dir) throw new TypeError('hub({ dir }): dir is the installation directory');
   const config = loadConfig(dir, { config: overrides, insecureOrigins });
+  checkColors(colors);
   const strings = { ...STRINGS, ...words };
   const say = (line) => log(`tunnel-sso ${config.name}: ${line}`);
   const accounts = accountStore(dir, { allowed: (user) => config.accounts.includes(user), now });
@@ -80,6 +82,7 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
   const origins = originsOf(config);
   const usage = config.usage ? loggerFor(config.usage.db, { now, log }) : null;
   let db = null;
+  const stop = new AbortController(); // close() ends the waits in progress
   const database = () => db || (db = openHubDb(dir));
   const hubCookie = { name: config.cookies.hub, domain: null, current: true };
   /* A previous name reads only sessions created before the hub first ran with it: nothing issues a session under a
@@ -166,13 +169,14 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
     }
     return deviceSecret;
   }
-  const mac = (text) => crypto.createHmac('sha256', deviceKey()).update(`device\0${text}`).digest('base64url');
-  const newDevice = (user) => { const body = `${user}.${newToken().slice(0, 22)}`; return `${body}.${mac(body)}`; };
+  // the MAC covers the user's epoch (last password, last revocation): a new password or a revoke ends the trust
+  const mac = (text, user) => crypto.createHmac('sha256', deviceKey()).update(`device\0${accounts.epochOf(user)}\0${text}`).digest('base64url');
+  const newDevice = (user) => { const body = `${user}.${newToken().slice(0, 22)}`; return `${body}.${mac(body, user)}`; };
   /** The device's nonce when the request carries a valid device cookie for `user`, else null. */
   function deviceOfUser(req, user) {
     const value = readCookie(req, deviceCookie);
     const m = /^([a-z0-9._-]{1,64})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})$/.exec(String(value || ''));
-    if (!m || m[1] !== user || !safeEqual(m[3], mac(`${m[1]}.${m[2]}`))) return null;
+    if (!m || m[1] !== user || !accounts.epochOf(user) || !safeEqual(m[3], mac(`${m[1]}.${m[2]}`, user))) return null;
     return m[2];
   }
 
@@ -227,14 +231,22 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
     if (!right) {
       const delay = locks.failed(turn);
       try {
-        if (delay) await wait(delay); // the turn is held through the wait, even if the client hangs up
+        if (delay) await wait(delay, stop.signal); // the turn is held through the wait, even if the client hangs up
       } finally { turn.release(); }
       say(`wrong password from ${ip} (${device || 'unknown device'})${turn.trusted ? ', a device this user signed in from before' : ''}`);
       return signin(res, 401, { error: strings.wrongPassword, user, next });
     }
     locks.succeeded(turn);
     if (isOutdated(stored)) accounts.rehash(user, password).catch((err) => say(`the password of ${user} was not hashed again: ${err.message}`));
-    const { token } = accounts.openRoot(user, { device, ip });
+    const { token, session: fresh } = accounts.openRoot(user, { device, ip });
+    // the same browser signing in again (a second tab left at the form): the root it had ends, and its app sessions
+    // of this user move to the new one, so one sign-out still ends every app of this browser
+    const before = candidates.map((c) => readCookie(req, c.name)).filter(isToken).map(sha256).filter((x) => x !== fresh.hash);
+    if (before.length) {
+      const d = database();
+      for (const x of before) d.prepare('UPDATE app_session SET root = ? WHERE root = ? AND user = ?').run(fresh.hash, x, user);
+      endRoots(before);
+    }
     say(`${user} signed in from ${ip} (${device || 'unknown device'})`);
     const cookies = [cookie(config.cookies.hub, token, ROOT_LIFETIME / 1000), cookie(deviceCookie, newDevice(user), ROOT_LIFETIME / 1000)];
     for (const c of config.cookies.previous.hub) if (readCookie(req, c.name) !== null) cookies.push(cookie(c.name, '', 0, { domain: c.domain }));
@@ -377,6 +389,7 @@ function hub({ dir, config: overrides, insecureOrigins, strings: words, colors =
     },
     /** Closes the hub's database and its handle on the access log (which writes what it kept in memory). */
     close() {
+      stop.abort(); // a wrong password's wait ends now, not seconds after the process wanted to exit
       if (usage) usage.close();
       if (db) { db.close(); db = null; }
     },

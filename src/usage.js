@@ -91,10 +91,14 @@ function hookExit() {
   hooked = true;
   process.once('exit', flushEverything);
   for (const signal of ['SIGTERM', 'SIGINT']) {
-    process.once(signal, () => {
+    // first in line, so the app's own listeners (a graceful shutdown) are still there to be counted, and run after
+    process.prependListener(signal, function onSignal() {
       flushEverything();
-      // a listener stops Node's own exit on the signal: with no other listener, the signal is sent again to exit
-      if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+      // a listener stops Node's own exit on the signal: when this is the only one, it steps aside and sends it again
+      if (process.listenerCount(signal) === 1) {
+        process.removeListener(signal, onSignal);
+        process.kill(process.pid, signal);
+      }
     });
   }
 }
@@ -112,20 +116,39 @@ function fileLogger(key) {
   let statements = null;
   let timer = null;
   let refs = 0;
+  let ended = false; // closed: a row that still arrives (a write that ends after close) must not reopen the file
   const limits = new Map(); // one line a minute about this file, whichever installation hit the error
 
-  function prepare() {
-    if (db) return statements;
-    const d = openLog(key);
-    statements = {
+  function statementsOf(d) {
+    return {
       lastOf: d.prepare('SELECT id, last, requests, pages FROM visit WHERE installation = ? AND app = ? AND user = ? AND device IS ? ORDER BY id DESC LIMIT 1'),
       insertVisit: d.prepare('INSERT INTO visit (installation, app, user, device, ip, first, last, requests, pages) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
       updateVisit: d.prepare('UPDATE visit SET last = ?, requests = ?, pages = ?, ip = ? WHERE id = ?'),
       insertPage: d.prepare('INSERT INTO page (visit, at, path) VALUES (?, ?, ?)'),
       insertWrite: d.prepare('INSERT INTO write (at, installation, app, user, method, path, status, ms, ip, device, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
     };
+  }
+
+  function prepare() {
+    if (db) return statements;
+    const d = openLog(key);
+    statements = statementsOf(d);
     db = d;
     return statements;
+  }
+
+  /** After close: one row through a connection opened and closed on the spot, so the file is never held again. */
+  function writeAlone(row) {
+    let d = null;
+    try {
+      d = openLog(key);
+      d.exec('PRAGMA busy_timeout = 2000;');
+      row.run(statementsOf(d));
+    } catch (err) {
+      row.fail(err);
+    } finally {
+      try { if (d) d.close(); } catch { /* closing anyway */ }
+    }
   }
 
   /** Runs the rows in order; at a lock, stops and tries again in a second. True when nothing is left. */
@@ -150,6 +173,7 @@ function fileLogger(key) {
   }
 
   function enqueue(row, warn) {
+    if (ended) { writeAlone(row); return; }
     if (queue.length >= QUEUE_MAX) {
       queue.shift();
       warn('full', `tunnel-sso: ${key} stayed locked; the oldest rows kept in memory were dropped`);
@@ -225,7 +249,14 @@ function fileLogger(key) {
         res.once('close', () => {
           const status = res.writableFinished === false ? null : res.statusCode;
           const ms = Math.max(0, now() - t);
-          const detail = state && state.detail ? JSON.stringify(state.detail) : null;
+          let detail = null;
+          if (state && state.detail) {
+            try {
+              detail = JSON.stringify(state.detail, (_, v) => (typeof v === 'bigint' ? String(v) : v));
+            } catch (err) {
+              warn('detail', `tunnel-sso: the detail of a write could not be written as JSON (${err.message}); the row goes without it`);
+            }
+          }
           enqueue({
             run: (s) => s.insertWrite.run(iso(t), installation, app, user, req.method, String(where || req.url || '').slice(0, PATH_MAX), status, ms, ip, device, detail),
             fail: (err) => warn('failed', `tunnel-sso: a write row was not logged (${key}): ${err.message}`),
@@ -258,6 +289,7 @@ function fileLogger(key) {
     if (db) { try { db.close(); } catch { /* already closed */ } }
     db = null;
     statements = null;
+    ended = true;
   }
 
   return {
@@ -283,7 +315,6 @@ function loggerFor(file, { now = Date.now, log } = {}) {
     file: key,
     track: (entry) => { if (!closed) l.track(entry, { now, warn }); },
     flush: () => l.flush({ warn }),
-    flushAll: () => l.flush({ warn }),
     close() {
       if (closed) return;
       closed = true;
