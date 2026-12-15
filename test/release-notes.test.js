@@ -61,7 +61,7 @@ test('the tag must name the version in package.json', () => {
 test('CHANGELOG.md: Unreleased on top, then a dated section for the version in package.json', () => {
   const headings = changelog.split('\n').filter((line) => line.startsWith('## '));
   assert.equal(headings[0], '## [Unreleased]');
-  assert.match(headings[1], new RegExp(`^## \\[${version.replace(/\./g, '\\.')}\\] - \\d{4}-\\d{2}-\\d{2}$`));
+  assert.match(headings[1], new RegExp(`^## \\[${version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\] - \\d{4}-\\d{2}-\\d{2}$`));
   assert.ok(releaseNotes(`v${version}`, { changelog, version }).length > 0);
 });
 
