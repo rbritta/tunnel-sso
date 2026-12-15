@@ -10,6 +10,8 @@ const { tempDir, clock, listen, whoami } = require('./helpers');
 const { main, when } = require('../src/cli');
 const usage = require('../src/usage');
 const { accountStore, lockStore } = require('../src/accounts');
+const { openHubDb } = require('../src/hub');
+const { newToken } = require('../src/util');
 const sso = require('../src');
 
 async function run(argv, { stdin = 'correct horse battery\n', ...rest } = {}) {
@@ -61,12 +63,21 @@ test('sessions, revoke, accounts --remove, app remove', async () => {
   await run(['accounts', dir, '--add', 'ana']);
   await run(['password', dir, 'ana']);
   const store = accountStore(dir);
-  store.openRoot('ana', { device: 'iPhone', ip: '203.0.113.7' });
+  const phone = store.openRoot('ana', { device: 'iPhone', ip: '203.0.113.7' }).session;
   store.openRoot('ana', { device: 'Windows', ip: '203.0.113.8' });
+  // the hub's side: an app session that came from the phone's root
+  const appSessions = (app) => { const db = openHubDb(dir); try { return db.prepare('SELECT count(*) AS n FROM app_session WHERE app = ?').get(app).n; } finally { db.close(); } };
+  const appSession = (root, app) => {
+    const db = openHubDb(dir);
+    try { db.prepare('INSERT INTO app_session (hash, root, user, app, expires, created) VALUES (?, ?, ?, ?, ?, ?)').run(newToken(), root, 'ana', app, Date.now() + 60000, Date.now()); } finally { db.close(); }
+  };
+  appSession(phone.hash, 'recipes');
+  assert.equal(appSessions('recipes'), 1);
   const s = await run(['sessions', dir]);
   assert.match(s.out, /ana\s+iPhone\s+203\.0\.113\.7/);
   assert.match((await run(['revoke', dir, 'ana'])).out, /2 session\(s\) ended for ana/);
   assert.match((await run(['sessions', dir])).out, /nobody is signed in/);
+  assert.equal(appSessions('recipes'), 0, "the app sessions of the revoked roots end with them");
   const stranger = await run(['revoke', dir, 'anna']);
   assert.equal(stranger.code, 1, 'revoking someone who is not there is not a success');
   assert.match(stranger.err, /"anna" is not an account here \(did you mean "ana"\?\)/);
@@ -83,6 +94,10 @@ test('sessions, revoke, accounts --remove, app remove', async () => {
   assert.equal((await run(['app', 'remove', dir, 'constructor'])).code, 1, 'nothing from the prototype');
   assert.equal((await run(['app', 'add', dir, 'constructor', 'https://constructor.example.com'])).code, 0);
 
+  // app remove ends the app's sessions first, whatever happens to its folder
+  appSession(accountStore(dir).openRoot('bob').session.hash, 'recipes');
+  assert.equal(appSessions('recipes'), 1);
+
   // a folder held open (Windows, the app running): the rest is done, and running it again finishes
   const real = fs.rmSync;
   fs.rmSync = () => { throw Object.assign(new Error('busy'), { code: 'EPERM' }); };
@@ -90,6 +105,7 @@ test('sessions, revoke, accounts --remove, app remove', async () => {
   try { held = await run(['app', 'remove', dir, 'recipes']); } finally { fs.rmSync = real; }
   assert.equal(held.code, 0);
   assert.match(held.out, /could not be deleted \(EPERM\), so recipes stays in the configuration/);
+  assert.equal(appSessions('recipes'), 0, 'its sessions are gone already');
   assert.ok(JSON.parse(fs.readFileSync(path.join(dir, 'tunnel-sso.json'), 'utf8')).apps.recipes, 'listed until its folder goes');
   assert.equal((await run(['app', 'remove', dir, 'recipes'])).code, 0, 'again: the folder goes');
   assert.equal(fs.existsSync(path.join(dir, 'apps', 'recipes')), false);
