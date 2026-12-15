@@ -4,7 +4,7 @@
 
 One login for the small web apps you run at home behind a Cloudflare Tunnel, and a record of who opened which app and when. A Node library with no dependencies: an app wraps its request handler once and its pages are behind the login.
 
-![ana opens the recipes app, is sent to the hub inside the diet app, types her password once, and then opens the budget app with no form](docs/demo.gif)
+![ana walks to Recipes, signs in once at the Diet hub, and Recipes and then Budget open for her, each with its own host-only cookie; a tunnel-sso usage receipt shows who opened what](docs/demo.gif)
 
 In use since December 2026 by its author: two installations on one home machine, 24 apps behind them.
 

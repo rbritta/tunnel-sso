@@ -40,7 +40,9 @@ function install(dir, origins, internal) {
   }
 }
 
-/** A tiny app: who is signed in, links to the others, a sign-out button. */
+/** A tiny app: its name in its own color, who is signed in, links to the others, a sign-out button. */
+const COLORS = { diet: '#16a34a', recipes: '#ea580c', budget: '#2563eb' };
+const title = (name) => name[0].toUpperCase() + name.slice(1);
 const page = (name, origins) => (req, res) => {
   if (req.url === '/state') {
     res.setHeader('content-type', 'application/json');
@@ -48,11 +50,14 @@ const page = (name, origins) => (req, res) => {
   }
   if (req.method === 'POST') { sso.detail({ note: 'saved' }); res.statusCode = 204; return res.end(); }
   const who = req.account.user || 'the machine itself';
-  const links = Object.entries(origins).filter(([n]) => n !== name).map(([n, o]) => `<a href="${o}/">${n}</a>`).join(' · ');
+  const links = Object.entries(origins).filter(([n]) => n !== name)
+    .map(([n, o]) => `<a href="${o}/" style="color:${COLORS[n]};font-weight:600;text-decoration:none">Open ${title(n)}</a>`).join(' &nbsp; ');
   res.setHeader('content-type', 'text/html; charset=utf-8');
-  return res.end(`<!doctype html><meta charset="utf-8"><title>${name}</title><body style="font:16px system-ui;margin:3rem">
-<h1>${name}</h1><p>Signed in as <b>${who}</b>.</p><p>${links}</p>
-<form method="post" action="/signout"><button>Sign out</button></form>`);
+  return res.end(`<!doctype html><meta charset="utf-8"><title>${title(name)}</title>
+<body style="margin:0;font:18px system-ui,sans-serif;background:#f8fafc;color:#0f172a">
+<header style="background:${COLORS[name]};color:#fff;padding:18px 32px;font-size:26px;font-weight:700">${title(name)}</header>
+<main style="padding:28px 32px"><p style="font-size:22px;margin:0 0 24px">Signed in as <b>${who}</b></p><p>${links}</p>
+<form method="post" action="/signout"><button style="font:inherit;font-size:15px;padding:6px 14px">Sign out</button></form></main>`);
 };
 
 async function serve(handler, port) {
