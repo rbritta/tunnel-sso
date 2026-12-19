@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Changed
+
+- The release workflow runs on `actions/upload-artifact` 7.0.2 and `actions/download-artifact` 8.0.2.
+
 ## [0.1.0] - 2026-12-15
 
 The first release: the specification in [docs/spec.md](docs/spec.md), working.
